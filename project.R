@@ -2,6 +2,9 @@ library(tidyverse)
 library(magrittr)
 library(Amelia)
 library(purrr)
+library(lubridate)
+
+set.seed(12)
 
 # Read data matches from 2020 to 2024
 matches <- list()
@@ -56,6 +59,94 @@ matches %<>% select(-c(score))
 # Names are not important because we have ids so we will drop them
 matches %<>% select(-c(winner_name, loser_name, tourney_name))
 
-# math_num is id of the match wich is useless information and tourney_id we dont want to use because models can learn to predict the winner based on the tournament it should rather predict from turnament features as surface, draw_size and so on
+# math_num is the id of the match wich is useless information and tourney_id we dont want to use because models can learn to predict the winner based on the tournament it should rather predict from turnament features as surface, draw_size and so on
 matches %<>% select(-c(match_num, tourney_id))
 
+# best of unique values
+matches %>% group_by(best_of) %>% summarise(count = n())
+# we will drop best of because it has only one value which is 3
+matches %<>% select(-best_of)
+
+# players ids are not important because we have the features of the players and model cant learn from them (big overfitting risk) so we will drop them
+matches %<>% select(-c(winner_id, loser_id))
+
+# columns types
+matches %>% summarise_all(class) %>% pivot_longer(everything(), names_to = "column", values_to = "type")
+
+# mutate columns types to right format
+matches %<>%  mutate(
+  surface       = as.factor(surface),
+  tourney_level = as.factor(tourney_level),
+  round         = as.factor(round),
+  winner_hand   = as.factor(winner_hand),
+  loser_hand    = as.factor(loser_hand),
+  winner_ioc    = as.factor(winner_ioc),
+  loser_ioc     = as.factor(loser_ioc)
+)
+
+
+# divide date into year and month to make it easier for the model to learn from it and also to drop the day because it is small change for the model to learn from it and it can cause overfitting and also we will drop the original date column
+matches %<>%
+  mutate(
+    tourney_date = ymd(tourney_date),
+    year  = year(tourney_date),
+    month = month(tourney_date)
+  ) %>%
+  select(-tourney_date)
+
+# looser and winner rank is most valuable information for the model so we will drop rows with missing values in these columns because imputing them is not a good idea and it can cause bias in the model
+matches %<>% filter(!is.na(winner_rank) & !is.na(loser_rank))
+
+# looser and winner age is also important information for the model so we will drop rows with missing values also missing percentage is very low ~0.15%
+matches %<>% filter(!is.na(winner_age) & !is.na(loser_age))
+# we have big amount of data (by connecting last 5 years) so we can afford to drop rows with missing values in important columns and we will not lose much information and also it will make our model better because it will not have to deal with missing values and it will learn from the real data
+
+# distibution of numeric columns
+matches %>%
+  select(winner_rank, loser_rank, winner_age, loser_age, winner_rank_points, loser_rank_points) %>%
+  summary()
+
+# plot distribution of numeric columns
+matches %>% 
+  select(winner_rank, loser_rank, winner_age, loser_age, winner_rank_points, loser_rank_points) %>%
+  pivot_longer(everything(), names_to = "column", values_to = "value") %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30, fill = "blue", color = "black") +
+  facet_wrap(~ column, scales = "free_x") +
+  theme_minimal() +
+  labs(title = "Distribution of Numeric Columns", x = "Value", y = "Frequency")
+
+# boxplots for numeric columns loser and winner in one plot to compare them 
+matches %>% 
+  select(winner_age, loser_age,
+         winner_rank, loser_rank,
+         winner_rank_points, loser_rank_points) %>%
+  
+  pivot_longer(cols = everything(),
+               names_to = "variable",
+               values_to = "value") %>%
+  
+  mutate(
+    type = ifelse(str_detect(variable, "winner"), "Winner", "Loser"),
+    feature = case_when(
+      str_detect(variable, "age") ~ "Age",
+      str_detect(variable, "rank_points") ~ "Rank Points",
+      str_detect(variable, "rank$") ~ "Rank"
+    )
+  ) %>%
+  
+  ggplot(aes(x = type, y = value, fill = type)) +
+  geom_boxplot() +
+  facet_wrap(~ feature, scales = "free_y") +
+  theme_minimal() +
+  labs(
+    title = "Winner vs Loser Comparison by Feature",
+    x = "",
+    y = "Value",
+    fill = "Player"
+  )
+
+# ages of winner and loser are almost the same, rank is lower (better) for winner than loser and rank points is higher for winner than loser which is expected because better players win more matches and get more points and have better rank
+# all outlier are real values because there are players with very high rank points and very low rank and also there are players with very high age and very low age so we will not drop any outliers because they are real values and they can be important for the model to learn from them 
+
+# 
