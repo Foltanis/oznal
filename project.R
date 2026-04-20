@@ -84,7 +84,6 @@ matches %<>%  mutate(
   loser_ioc     = as.factor(loser_ioc)
 )
 
-
 # divide date into year and month to make it easier for the model to learn from it and also to drop the day because it is small change for the model to learn from it and it can cause overfitting and also we will drop the original date column
 matches %<>%
   mutate(
@@ -149,4 +148,36 @@ matches %>%
 # ages of winner and loser are almost the same, rank is lower (better) for winner than loser and rank points is higher for winner than loser which is expected because better players win more matches and get more points and have better rank
 # all outlier are real values because there are players with very high rank points and very low rank and also there are players with very high age and very low age so we will not drop any outliers because they are real values and they can be important for the model to learn from them 
 
-# 
+# Randomly assign winner/loser to p1/p2 so model cant cheat
+n <- nrow(matches)
+flip <- sample(c(TRUE, FALSE), n, replace = TRUE)
+
+matches %<>%
+  mutate(
+    # Numeric features as differences (p1 - p2)
+    rank_diff        = if_else(flip, winner_rank         - loser_rank,
+                               loser_rank          - winner_rank),
+    rank_points_diff = if_else(flip, winner_rank_points  - loser_rank_points,
+                               loser_rank_points   - winner_rank_points),
+    
+    # Categorical features for p1
+    p1_hand = if_else(flip, winner_hand, loser_hand),
+    p1_ioc  = if_else(flip, winner_ioc,  loser_ioc),
+    p2_hand = if_else(flip, loser_hand,  winner_hand),
+    p2_ioc  = if_else(flip, loser_ioc,   winner_ioc),
+    p1_age = if_else(flip, winner_age, loser_age),
+    p2_age = if_else(flip, loser_age,  winner_age),
+    
+    # Target: 1 if p1 won, 0 if p1 lost
+    target = as.factor(if_else(flip, 1L, 0L))
+  ) %>%
+  # Drop original winner/loser columns
+  select(-c(winner_rank, loser_rank,
+            winner_rank_points, loser_rank_points,
+            winner_age, loser_age,
+            winner_hand, loser_hand,
+            winner_ioc, loser_ioc))
+
+# Sanity checks
+table(matches$target)       # should be roughly 50/50
+
