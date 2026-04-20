@@ -3,6 +3,9 @@ library(magrittr)
 library(Amelia)
 library(purrr)
 library(lubridate)
+library(correlation)
+library(corrplot)
+library(rcompanion)
 
 set.seed(12)
 
@@ -181,3 +184,55 @@ matches %<>%
 # Sanity checks
 table(matches$target)       # should be roughly 50/50
 
+# Number of different countries in p1_ioc and p2_ioc and count
+country_table <- matches %>% 
+  select(p1_ioc, p2_ioc) %>%
+  pivot_longer(everything(), names_to = "player", values_to = "ioc") %>%
+  group_by(ioc) %>%
+  summarise(count = n()) %>%
+  arrange(desc(count))
+country_table %>% print(n = 108) # top 10 countries
+
+# draw size have just one value which is 32 so we will drop it
+matches %<>% select(-draw_size)
+
+# correlation matrix of numeric features 
+correlation(matches)
+
+num_df <- matches[sapply(matches, is.numeric)] # only numeric columns for correlation matrix
+cor_mat <- cor(num_df, use = "pairwise.complete.obs")
+
+corrplot(cor_mat,
+         method = "color",
+         type = "upper",
+         tl.col = "black",
+         tl.srt = 45,
+         addCoef.col = "black",    # adds numbers
+         number.cex = 0.7,         # number size
+         number.digits = 2,        # 2 decimal places
+         diag = FALSE)             # hide diagonal (always 1)
+
+# t-test for each numeric feature vs target
+numeric_cols <- c("rank_diff", "rank_points_diff", "p1_age", "p2_age", "year", "month")
+
+map(numeric_cols, ~ {
+  t_result <- t.test(matches[[.x]] ~ matches$target)
+  tibble(
+    feature  = .x,
+    p_value  = t_result$p.value,
+    mean_p1win  = t_result$estimate[1],
+    mean_p1loss = t_result$estimate[2]
+  )
+}) %>% bind_rows()
+
+
+factor_cols <- c("surface", "tourney_level", "round", "p1_hand", "p2_hand")
+
+map(factor_cols, ~ {
+  tbl <- table(matches[[.x]], matches$target)
+  tibble(
+    feature   = .x,
+    p_value   = chisq.test(tbl)$p.value,
+    cramers_v = cramerV(tbl)
+  )
+}) %>% bind_rows()
