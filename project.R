@@ -53,7 +53,7 @@ matches %<>% select(-all_of(names(missing_percentage[missing_percentage > 50])))
 missing_percentage <- missing_percentage[missing_percentage <= 50]
 missing_percentage
 
-# Height for looser is 31.71% missing and for winner 16.69% also there are nonsense values as 3, 15, 71 and so on so we desided to drop these columns
+# Height for loser is 31.71% missing and for winner 16.69% also there are nonsense values as 3, 15, 71 and so on so we desided to drop these columns
 matches %<>% select(-c(winner_ht, loser_ht))
 
 # Score tells us the result of the game and its post game information so we will not drop it
@@ -236,3 +236,9 @@ map(factor_cols, ~ {
     cramers_v = cramerV(tbl)
   )
 }) %>% bind_rows()
+
+# What's driving the hand effect?
+table(matches$p1_hand, matches$target) %>% prop.table(margin = 1)
+table(matches$p2_hand, matches$target) %>% prop.table(margin = 1)
+
+matches %>% count(p1_hand, sort = TRUE)
