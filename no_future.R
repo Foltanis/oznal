@@ -30,7 +30,7 @@ missing_columns
 matches <- bind_rows(matches)
 
 # Missing map 
-missmap(matches, main = "Missing values in ATP Matches Futures dataset", col = c("red", "green"), legend = TRUE)
+missmap(matches, main = "Missing values in ATP Matches dataset", col = c("red", "green"), legend = TRUE)
 
 # Check for duplicates
 duplicates <- matches %>% group_by(tourney_id, match_num) %>% 
@@ -38,9 +38,9 @@ duplicates <- matches %>% group_by(tourney_id, match_num) %>%
 duplicates
 
 # Percentage of missing values in each column where 
-missing_percentage <- round(colSums(is.na(matches)) / nrow(matches) * 100, 2)
-missing_percentage
-
+missing_percentage <- (colSums(is.na(matches)) / nrow(matches) * 100)
+# exclude 0 missing values
+missing_percentage <- missing_percentage[missing_percentage > 0]
 missing_percentage
 
 # Delete columns with more than 50% missing values
@@ -48,10 +48,70 @@ matches %<>% select(-all_of(names(missing_percentage[missing_percentage > 50])))
 missing_percentage <- missing_percentage[missing_percentage <= 50]
 missing_percentage
 
+# minutes are post-match information so we will drop it
+matches %<>% select(-c(minutes))
+
+# drop rows where 10 or more columns are missing because it is too much missing values and it can cause bias in the model and also we have enough data to drop these rows
+matches %<>% filter(rowSums(is.na(.)) < 10)
+
+matches2 <- matches
+
+matches <- matches2
+
+# find players with missing height and for each player with missing height try to find his height from other matches
+missing_height_players <- matches %>%
+  filter(is.na(winner_ht)) %>%
+  select(player = winner_id) %>%
+  bind_rows(
+    matches %>%
+      filter(is.na(loser_ht)) %>%
+      select(player = loser_id)
+  ) %>%
+  distinct()
+
+# number of players with missing height
+nrow(missing_height_players)
+
+# for each player with missing height try to find his height from other matches
+missing_counter <- 0
+found_counter <- 0
+for (player in missing_height_players$player) { 
+  player_height <- matches %>%
+    filter(winner_id == player & !is.na(winner_ht)) %>%
+    pull(winner_ht) %>%
+    first()
+  
+  if (is.na(player_height)) {
+    player_height <- matches %>%
+      filter(loser_id == player & !is.na(loser_ht)) %>%
+      pull(loser_ht) %>%
+      first()
+  }
+  
+  if (!is.na(player_height)) {
+    matches <- matches %>%
+      mutate(
+        winner_ht = if_else(winner_id == player & is.na(winner_ht), player_height, winner_ht),
+        loser_ht  = if_else(loser_id == player & is.na(loser_ht), player_height, loser_ht)
+      )
+    found_counter <- found_counter + 1
+    }
+    else {
+      missing_counter <- missing_counter + 1
+  }
+}
+found_counter
+missing_counter
+
+# drop all row where hight or age or rank or rank points is missing
+matches %<>% filter(!is.na(winner_ht) & !is.na(loser_ht) &
+                      !is.na(winner_age) & !is.na(loser_age) &
+                      !is.na(winner_rank) & !is.na(loser_rank) &
+                      !is.na(winner_rank_points) & !is.na(loser_rank_points))
+
+
 # turney_id and name can be droped because we have turney_level
 matches %<>% select(-c(tourney_id, tourney_name))
-
-
 
 
 
