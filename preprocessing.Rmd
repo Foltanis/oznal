@@ -1,0 +1,1134 @@
+---
+title: "ATP Match Outcome Prediction — Data Preprocessing & Feature Engineering"
+author: "Capstone Project"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: show
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width  = 10,
+  fig.height = 6
+)
+```
+
+# 1. Setup
+
+```{r libraries}
+library(tidyverse)
+library(magrittr)
+library(Amelia)
+library(purrr)
+library(lubridate)
+library(corrplot)
+library(rcompanion)
+library(stringr)
+library(zoo)
+
+set.seed(12)
+```
+
+------------------------------------------------------------------------
+
+# 2. Load Data
+
+We load ten years of ATP main tour match data (2015–2024) from the Jeff
+Sackmann open dataset. Each row represent one match - winner/loser
+identifiers, rankings, serve statistics, and match context. We first
+perform a sanity check to confirm column consistency across years — some
+older files occasionally omit columns that were added in later seasons.
+
+```{r load-data}
+matches <- list()
+for (year in 2015:2024) {
+  file_name <- paste0("atp_matches_", year, ".csv")
+  matches[[as.character(year)]] <- read_csv(file_name, show_col_types = FALSE)
+}
+
+# Sanity check: identify columns missing in any individual year
+all_columns <- unique(unlist(lapply(matches, colnames)))
+
+missing_columns <- lapply(names(matches), function(year) {
+  setdiff(all_columns, colnames(matches[[year]]))
+})
+names(missing_columns) <- names(matches)
+missing_columns
+
+# Combine all years into a single data frame
+matches <- bind_rows(matches)
+
+cat("Total matches loaded:", nrow(matches), "\n")
+cat("Columns:", ncol(matches), "\n")
+```
+
+------------------------------------------------------------------------
+
+# 3. Initial Data Quality Assessment
+
+## 3.1 Missing value map
+
+```{r missmap}
+missmap(matches,
+        main   = "Missing values in ATP Matches dataset",
+        col    = c("red", "green"),
+        legend = TRUE)
+```
+
+## 3.2 Duplicate check
+
+```{r duplicates}
+duplicates <- matches %>%
+  group_by(tourney_id, match_num) %>%
+  filter(n() > 1)
+
+cat("Duplicate match records found:", nrow(duplicates), "\n")
+```
+
+## 3.3 Missing percentage per column
+
+```{r missing-pct}
+missing_percentage <- colSums(is.na(matches)) / nrow(matches) * 100
+missing_percentage <- missing_percentage[missing_percentage > 0]
+sort(missing_percentage, decreasing = TRUE)
+```
+
+------------------------------------------------------------------------
+
+# 4. Cleaning
+
+## 4.1 Drop high-missingness columns
+
+More than 50% missing values in columns is not acceptable for us so they
+are dropped. `minutes` is dropped — it is post-match information so
+including it would constitute data leakage in a pre-match prediction
+model.
+
+```{r drop-high-missing}
+matches %<>% select(-all_of(names(missing_percentage[missing_percentage > 50])))
+missing_percentage <- missing_percentage[missing_percentage <= 50]
+
+# minutes = post-match info, drop to avoid leakage
+matches %<>% select(-minutes)
+
+cat("Remaining columns:", ncol(matches), "\n")
+```
+
+## 4.2 Drop rows with excessive missing values
+
+Rows where 10 or more columns are simultaneously missing are
+structurally incomplete — these typically correspond to walkovers or
+matches with no recorded statistics. We have sufficient data across 10
+years to afford dropping them without meaningful information loss.
+
+```{r drop-sparse-rows}
+before <- nrow(matches)
+matches %<>% filter(rowSums(is.na(.)) < 10)
+cat("Rows dropped:", before - nrow(matches), "\n")
+cat("Rows remaining:", nrow(matches), "\n")
+```
+
+## 4.3 Height imputation from player history
+
+Player height is a fixed physical attribute — it does not change between
+matches. Where a player's height is missing in one match, we can recover
+it from any other match in the dataset where that player appears. This
+player-level imputation is more principled than statistical imputation
+(e.g. median), which would assign an average height to all unknown
+players regardless of their actual physique.
+
+```{r height-imputation}
+# Identify all players with at least one missing height record
+missing_height_players <- matches %>%
+  filter(is.na(winner_ht)) %>% select(player = winner_id) %>%
+  bind_rows(matches %>% filter(is.na(loser_ht)) %>% select(player = loser_id)) %>%
+  distinct()
+
+cat("Players with missing height:", nrow(missing_height_players), "\n")
+
+# For each such player, find their height from another match and backfill
+missing_counter <- 0
+found_counter   <- 0
+
+for (player in missing_height_players$player) {
+  player_height <- matches %>%
+    filter(winner_id == player, !is.na(winner_ht)) %>%
+    pull(winner_ht) %>% first()
+
+  if (is.na(player_height)) {
+    player_height <- matches %>%
+      filter(loser_id == player, !is.na(loser_ht)) %>%
+      pull(loser_ht) %>% first()
+  }
+
+  if (!is.na(player_height)) {
+    matches <- matches %>%
+      mutate(
+        winner_ht = if_else(winner_id == player & is.na(winner_ht), player_height, winner_ht),
+        loser_ht  = if_else(loser_id  == player & is.na(loser_ht),  player_height, loser_ht)
+      )
+    found_counter <- found_counter + 1
+  } else {
+    missing_counter <- missing_counter + 1
+  }
+}
+
+cat("Heights recovered:", found_counter, "\n")
+cat("Players with no height found anywhere:", missing_counter, "\n")
+```
+
+## 4.4 Drop remaining rows with missing critical features
+
+Rank, age, height, and rank points are our primary predictive features.
+Imputing rank with a statistical estimate would be misleading — a
+median-imputed rank does not represent any real player's competitive
+standing. Since missingness in these columns is below 5%, row deletion
+introduces negligible bias while keeping the feature set clean and
+trustworthy.
+
+```{r drop-missing-critical}
+before <- nrow(matches)
+matches %<>% filter(
+  !is.na(winner_ht),          !is.na(loser_ht),
+  !is.na(winner_age),         !is.na(loser_age),
+  !is.na(winner_rank),        !is.na(loser_rank),
+  !is.na(winner_rank_points), !is.na(loser_rank_points)
+)
+cat("Rows dropped:", before - nrow(matches), "\n")
+cat("Rows remaining:", nrow(matches), "\n")
+```
+
+## 4.5 Fix erroneous height values
+
+Manual inspection of the summary statistics revealed two height values
+that are physically impossible for professional tennis players. We
+verified the correct heights from external sources and corrected them
+directly.
+
+```{r fix-heights}
+# Player 134087: recorded as 15cm, actual height 193cm (verified)
+# Player 209907: recorded as 71cm, actual height 178cm (verified)
+matches %<>% mutate(
+  loser_ht = case_when(
+    loser_id == 134087 ~ 193,
+    loser_id == 209907 ~ 178,
+    TRUE ~ loser_ht
+  )
+)
+```
+
+## 4.6 Drop unnecessary identifier and name columns
+
+Tournament ID and name are redundant — tournament characteristics are
+captured by `tourney_level`, `surface`, and `draw_size`. Player names
+are redundant given player IDs. Match number is an arbitrary ordering
+within a tournament with no predictive meaning.
+
+```{r drop-identifiers}
+matches %<>% select(-c(tourney_id, tourney_name, winner_name, loser_name, match_num))
+```
+
+------------------------------------------------------------------------
+
+# 5. Encoding Categorical Variables
+
+## 5.1 Surface — one-hot encoding
+
+Surface is a nominal variable (Hard, Clay, Grass, Carpet) with no
+natural order. We use one-hot encoding with Carpet as the implicit
+reference level (all zeros). The original text column is kept
+temporarily — it is needed later for computing surface-specific rolling
+win rates.
+
+```{r encode-surface}
+matches %>% count(surface, sort = TRUE)
+
+matches %<>% mutate(
+  surface_hard  = as.integer(surface == "Hard"),
+  surface_clay  = as.integer(surface == "Clay"),
+  surface_grass = as.integer(surface == "Grass")
+  # Carpet = reference level (all zeros)
+)
+```
+
+## 5.2 Tournament level — ordinal encoding
+
+Tournament level has a natural prestige/difficulty hierarchy, making
+ordinal encoding appropriate. The Olympics (O) is assigned the same
+level as Masters 1000 — it is a once-every-four-years event with
+mandatory top-player participation, comparable in field strength to a
+Masters 1000.
+
+```{r encode-tourney-level}
+matches %>% count(tourney_level, sort = TRUE)
+
+matches %<>% mutate(
+  tourney_level_ord = case_when(
+    tourney_level == "G" ~ 5,  # Grand Slam — highest prestige
+    tourney_level == "F" ~ 4,  # Tour Finals — top 8 players only
+    tourney_level == "M" ~ 3,  # Masters 1000
+    tourney_level == "O" ~ 3,  # Olympics — comparable field to Masters
+    tourney_level == "A" ~ 2,  # ATP 500 / 250
+    tourney_level == "D" ~ 1,  # Davis Cup
+    TRUE                 ~ 1
+  )
+)
+matches %<>% select(-tourney_level)
+```
+
+## 5.3 Round — ordinal encoding
+
+Round represents how far into the tournament the match occurs. Later
+rounds imply both players have already beaten stronger opponents, so the
+ordinal encoding captures competitive context. `RR` (round robin at Tour
+Finals) is treated as equivalent to R32 in difficulty. `BR` (Olympic
+bronze medal match) is ranked lowest — both players arrive from a
+semifinal loss.
+
+```{r encode-round}
+matches %>% count(round, sort = TRUE)
+
+matches %<>% mutate(
+  round_ord = case_when(
+    round == "F"    ~ 8,
+    round == "SF"   ~ 7,
+    round == "QF"   ~ 6,
+    round == "R16"  ~ 5,
+    round == "R32"  ~ 4,
+    round == "R64"  ~ 3,
+    round == "R128" ~ 2,
+    round == "RR"   ~ 4,
+    round == "BR"   ~ 1,
+    TRUE            ~ 1
+  )
+)
+matches %<>% select(-round)
+```
+
+## 5.4 Player nationality — regional one-hot encoding
+
+With 81 distinct nationalities, using raw country codes would create
+excessive dummy variables and risk overfitting. We group countries into
+geographic regions that correspond to distinct tennis playing
+traditions: South American players are predominantly clay-court
+specialists, North Americans hardcourt players, and so on. This grouping
+preserves theoretically meaningful signal while keeping dimensionality
+manageable. The "OTHER" category (all region dummies = 0) serves as the
+reference level.
+
+```{r encode-regions}
+matches %>%
+  select(winner_ioc, loser_ioc) %>%
+  pivot_longer(everything(), values_to = "ioc") %>%
+  count(ioc, sort = TRUE) %>%
+  print(n = 20)
+
+region_map <- function(x) {
+  case_when(
+    x %in% c("USA", "CAN")                                    ~ "NorthAmerica",
+    x %in% c("ARG", "BRA", "CHI", "COL", "ECU",
+              "BOL", "PER", "URU", "VEN")                     ~ "SouthAmerica",
+    x %in% c("MEX", "JAM", "BAR", "DOM", "CRC",
+              "ESA", "GUA")                                    ~ "CentralAmerica_Caribbean",
+    x %in% c("ESP", "FRA", "ITA", "GER", "GBR", "AUT", "BEL",
+              "CRO", "CZE", "DEN", "FIN", "GRE", "HUN", "IRL",
+              "LTU", "LUX", "MDA", "MON", "NED", "NOR", "POL",
+              "POR", "ROU", "SLO", "SVK", "SUI", "SWE", "UKR",
+              "BLR", "BUL", "BIH", "SRB", "CYP", "EST", "LAT",
+              "GEO")                                           ~ "Europe",
+    x %in% c("RUS", "KAZ", "UZB")                            ~ "Russia_CentralAsia",
+    x %in% c("AUS", "NZL")                                    ~ "Oceania",
+    x %in% c("JPN", "KOR", "CHN", "TPE", "HKG",
+              "IND", "INA", "THA", "VIE")                     ~ "Asia",
+    x %in% c("RSA", "ZIM", "EGY", "MAR", "ALG",
+              "TUN", "TOG")                                    ~ "Africa",
+    x %in% c("ISR", "JOR", "LBN", "LIB", "IRI")              ~ "MiddleEast",
+    TRUE                                                       ~ "OTHER"
+  )
+}
+
+matches <- matches %>%
+  mutate(
+    winner_region = region_map(winner_ioc),
+    loser_region  = region_map(loser_ioc)
+  ) %>%
+  mutate(
+    winner_north_america      = as.integer(winner_region == "NorthAmerica"),
+    winner_south_america      = as.integer(winner_region == "SouthAmerica"),
+    winner_central_america    = as.integer(winner_region == "CentralAmerica_Caribbean"),
+    winner_europe             = as.integer(winner_region == "Europe"),
+    winner_russia_centralasia = as.integer(winner_region == "Russia_CentralAsia"),
+    winner_oceania            = as.integer(winner_region == "Oceania"),
+    winner_asia               = as.integer(winner_region == "Asia"),
+    winner_africa             = as.integer(winner_region == "Africa"),
+    winner_middleeast         = as.integer(winner_region == "MiddleEast"),
+
+    loser_north_america       = as.integer(loser_region == "NorthAmerica"),
+    loser_south_america       = as.integer(loser_region == "SouthAmerica"),
+    loser_central_america     = as.integer(loser_region == "CentralAmerica_Caribbean"),
+    loser_europe              = as.integer(loser_region == "Europe"),
+    loser_russia_centralasia  = as.integer(loser_region == "Russia_CentralAsia"),
+    loser_oceania             = as.integer(loser_region == "Oceania"),
+    loser_asia                = as.integer(loser_region == "Asia"),
+    loser_africa              = as.integer(loser_region == "Africa"),
+    loser_middleeast          = as.integer(loser_region == "MiddleEast")
+  ) %>%
+  select(-c(winner_ioc, loser_ioc, winner_region, loser_region))
+```
+
+## 5.5 Date parsing and sorting
+
+We parse the date and sort the entire dataset chronologically. **This
+step is critical** — every rolling feature computed later must only look
+backwards in time. Sorting before computing rolling statistics ensures
+we never accidentally use future information.
+
+```{r parse-date}
+matches %<>%
+  mutate(match_date = ymd(tourney_date)) %>%
+  select(-tourney_date) %>%
+  arrange(match_date)
+```
+
+------------------------------------------------------------------------
+
+# 6. Exploratory Data Analysis
+
+## 6.1 Numeric distributions
+
+```{r dist-numeric}
+matches %>%
+  select(winner_rank, loser_rank, winner_age, loser_age,
+         winner_rank_points, loser_rank_points, winner_ht, loser_ht) %>%
+  pivot_longer(everything()) %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 40, fill = "steelblue", color = "white") +
+  facet_wrap(~ name, scales = "free") +
+  theme_minimal() +
+  labs(title = "Distribution of key numeric features",
+       x = "Value", y = "Count")
+```
+
+Rank and rank points are heavily right-skewed — there are many more
+low-ranked players than top-ranked ones, which is expected in a
+professional sport with a long tail of participants. Age and height are
+approximately normally distributed, consistent with a professional
+player population.
+
+## 6.2 Winner vs loser comparison
+
+The most important EDA plot — this directly validates our hypothesis
+that pre-match features separate winners from losers before any model is
+trained.
+
+```{r winner-loser-comparison}
+matches %>%
+  select(winner_rank, loser_rank, winner_age, loser_age,
+         winner_rank_points, loser_rank_points, winner_ht, loser_ht) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  mutate(
+    player  = if_else(str_detect(variable, "winner"), "Winner", "Loser"),
+    feature = case_when(
+      str_detect(variable, "rank_points") ~ "Rank Points",
+      str_detect(variable, "rank$")       ~ "Rank",
+      str_detect(variable, "age")         ~ "Age",
+      str_detect(variable, "ht")          ~ "Height"
+    ),
+    value = case_when(
+      feature %in% c("Rank", "Rank Points") ~ log1p(value),
+      TRUE ~ value
+    )
+  ) %>%
+  ggplot(aes(x = player, y = value, fill = player)) +
+  geom_boxplot() +
+  facet_wrap(~ feature, scales = "free_y") +
+  theme_minimal() +
+  labs(title = "Winner vs Loser comparison (Rank & Rank Points on log scale)",
+       x = "", y = "Value", fill = "")
+```
+
+Winners have clearly lower (better) ranks and higher rank points than
+losers, confirming that ranking is a strong signal. Height is slightly
+higher for winners on average, which is consistent with the serve
+advantage tall players have in professional tennis.
+
+## 6.3 Hand type distribution
+
+```{r hand-distribution}
+matches %>%
+  select(winner_hand, loser_hand) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "hand") %>%
+  count(variable, hand) %>%
+  ggplot(aes(x = hand, y = n, fill = variable)) +
+  geom_col(position = "dodge") +
+  theme_minimal() +
+  labs(title = "Hand type distribution for winners and losers",
+       x = "Hand", y = "Count", fill = "")
+```
+
+Right-handed players dominate the dataset as expected. The win rates
+between left and right-handed players appear similar, suggesting
+handedness alone is not a strong standalone predictor, though it may
+interact with opponent handedness in meaningful ways.
+
+------------------------------------------------------------------------
+
+# 7. Reshaping to Long Format for Rolling Statistics
+
+## Why long format?
+
+The raw data has one row per match with separate winner/loser columns.
+To compute player-specific historical statistics (form, serve averages,
+fatigue), we need to think from each **player's perspective** across
+their career.
+
+We reshape so that **each match produces two rows** — one for the winner
+and one for the loser — both referencing the same `match_id`. Each row
+represents "player X played match Y and won/lost." This allows us to
+group by `player_id` and compute rolling career statistics.
+
+```{r long-format}
+winner_long <- matches %>%
+  transmute(
+    match_id    = row_number(),
+    match_date,
+    surface,                   # kept as text for surface-specific grouping later
+    player_id   = winner_id,
+    opponent_id = loser_id,
+    won         = 1L,
+    rank        = winner_rank,
+    aces        = w_ace,
+    df          = w_df,
+    svpt        = w_svpt,
+    first_in    = w_1stIn,
+    first_won   = w_1stWon,
+    second_won  = w_2ndWon,
+    sv_gms      = w_SvGms,
+    bp_saved    = w_bpSaved,
+    bp_faced    = w_bpFaced,
+    hand              = winner_hand,
+    age               = winner_age,
+    ht                = winner_ht,
+    north_america     = winner_north_america,
+    south_america     = winner_south_america,
+    central_america   = winner_central_america,
+    europe            = winner_europe,
+    russia_centralasia= winner_russia_centralasia,
+    oceania           = winner_oceania,
+    asia              = winner_asia,
+    africa            = winner_africa,
+    middleeast        = winner_middleeast
+  )
+
+loser_long <- matches %>%
+  transmute(
+    match_id    = row_number(),
+    match_date,
+    surface,
+    player_id   = loser_id,
+    opponent_id = winner_id,
+    won         = 0L,
+    rank        = loser_rank,
+    aces        = l_ace,
+    df          = l_df,
+    svpt        = l_svpt,
+    first_in    = l_1stIn,
+    first_won   = l_1stWon,
+    second_won  = l_2ndWon,
+    sv_gms      = l_SvGms,
+    bp_saved    = l_bpSaved,
+    bp_faced    = l_bpFaced,
+    hand              = loser_hand,
+    age               = loser_age,
+    ht                = loser_ht,
+    north_america     = loser_north_america,
+    south_america     = loser_south_america,
+    central_america   = loser_central_america,
+    europe            = loser_europe,
+    russia_centralasia= loser_russia_centralasia,
+    oceania           = loser_oceania,
+    asia              = loser_asia,
+    africa            = loser_africa,
+    middleeast        = loser_middleeast
+  )
+
+long_data <- bind_rows(winner_long, loser_long) %>%
+  arrange(match_date, match_id)
+
+cat("Long format rows:", nrow(long_data))
+```
+
+------------------------------------------------------------------------
+
+# 8. Rolling Feature Engineering
+
+## Core principle: no future leakage
+
+Every rolling feature is computed using **only matches that occurred
+strictly before the current match**. We achieve this by applying
+`lag(..., 1)` after `rollmeanr()` — the rolling mean covers the window
+ending at the current row, and `lag` shifts it one step back so the
+current match is never included in its own feature computation.
+
+The `zoo::rollmeanr()` function with `fill = NA` returns `NA` for rows
+where the window is not yet full (e.g. a player's first 4 matches have
+no `form_last5`). These NAs are handled by median imputation in step 11.
+
+## 8.1 General rolling stats
+
+```{r rolling-stats, cache=TRUE}
+compute_player_rolling_stats <- function(df) {
+  df %>%
+    group_by(player_id) %>%
+    arrange(match_date, match_id) %>%
+    mutate(
+      match_num_career = row_number(),
+
+      # Form: win rate over last 5 and last 10 matches
+      # lag() shifts the window so current match is not included
+      form_last5  = lag(zoo::rollmeanr(won, k = 5,  fill = NA, align = "right"), 1),
+      form_last10 = lag(zoo::rollmeanr(won, k = 10, fill = NA, align = "right"), 1),
+
+      # Career win rate up to (not including) this match
+      cum_wins    = lag(cumsum(won),       1, default = 0),
+      cum_matches = lag(row_number(),      1, default = 0),
+      form_career = cum_wins / pmax(cum_matches, 1),
+
+      # Average aces per match over last 20 matches
+      avg_aces_per_match = lag(
+        zoo::rollmeanr(replace_na(aces, 0), k = 20, fill = NA, align = "right"), 1
+      ),
+
+      # Average double faults per match over last 20 matches
+      avg_df_per_match = lag(
+        zoo::rollmeanr(replace_na(df, 0), k = 20, fill = NA, align = "right"), 1
+      ),
+
+      # First serve percentage: first serves in / total serve points
+      avg_1stserve_pct = lag(
+        zoo::rollmeanr(
+          if_else(!is.na(first_in) & !is.na(svpt) & svpt > 0,
+                  first_in / svpt, NA_real_),
+          k = 20, fill = NA, align = "right"
+        ), 1
+      ),
+
+      # Hold percentage: proportion of service games held
+      # Formula: (service games - broken games) / service games
+      avg_hold_pct = lag(
+        zoo::rollmeanr(
+          if_else(!is.na(bp_saved) & !is.na(bp_faced) & !is.na(sv_gms) & sv_gms > 0,
+                  (sv_gms - (bp_faced - bp_saved)) / sv_gms, NA_real_),
+          k = 20, fill = NA, align = "right"
+        ), 1
+      )
+    ) %>%
+    ungroup()
+}
+
+cat("Computing rolling player stats (this may take 1-2 minutes)...\n")
+long_stats <- compute_player_rolling_stats(long_data)
+cat("Done.\n")
+```
+
+## 8.2 Surface-specific win rate
+
+A player's overall win rate may obscure surface specialisation — a clay
+court specialist may win 70% on clay but only 45% on hard courts. We
+compute a separate cumulative win rate per player per surface to capture
+this effect.
+
+```{r surface-win-rate}
+long_stats <- long_stats %>%
+  group_by(player_id, surface) %>%
+  arrange(match_date, match_id) %>%
+  mutate(
+    surface_cum_wins    = lag(cumsum(won),       1, default = 0),
+    surface_cum_matches = lag(row_number(),      1, default = 1),
+    surface_win_rate    = surface_cum_wins / pmax(surface_cum_matches, 1)
+  ) %>%
+  ungroup()
+```
+
+## 8.3 Ace rate on current surface
+
+A player's ace rate varies by surface — hard courts produce more aces
+than clay. We compute a rolling ace rate separately per player per
+surface to capture serve effectiveness in the specific conditions of
+this match.
+
+```{r ace-rate-surface}
+long_stats <- long_stats %>%
+  group_by(player_id, surface) %>%
+  arrange(match_date, match_id) %>%
+  mutate(
+    ace_rate_on_surface = lag(
+      zoo::rollmeanr(replace_na(aces, 0), k = 20, fill = NA, align = "right"), 1
+    )
+  ) %>%
+  ungroup()
+```
+
+## 8.4 Fatigue — matches in last 30 days
+
+A player who has played many matches in the past month may be physically
+fatigued, which could affect performance. Standard `rollmean` operates
+on a fixed row count, not a time window, so we use a custom function
+that counts matches within a calendar window.
+
+```{r fatigue}
+compute_fatigue <- function(dates) {
+  map_int(seq_along(dates), function(i) {
+    if (i == 1) return(0L)
+    past <- dates[1:(i - 1)]
+    sum(as.integer(dates[i] - past) <= 30)
+  })
+}
+
+long_stats <- long_stats %>%
+  group_by(player_id) %>%
+  arrange(match_date) %>%
+  mutate(matches_last_30d = compute_fatigue(match_date)) %>%
+  ungroup()
+```
+
+------------------------------------------------------------------------
+
+# 9. Tiebreak Win Rate
+
+Tiebreaks are high-pressure situations that may reveal mental resilience
+distinct from overall win rate. We parse the score string to identify
+matches that contained tiebreaks and compute a player's historical
+tiebreak win rate.
+
+Note: the Sackmann dataset records the overall match winner but not who
+won individual tiebreak sets. We approximate by assuming the match
+winner won the decisive tiebreak — a simplification that is reasonable
+for most matches but may be imprecise in sets-based analysis.
+
+```{r tiebreaks}
+tiebreak_data <- matches %>%
+  mutate(match_id = row_number()) %>%
+  select(match_id, match_date, winner_id, loser_id, score) %>%
+  mutate(
+    n_tiebreaks               = str_count(score, "\\(\\d+\\)"),
+    has_tiebreak              = n_tiebreaks > 0,
+    winner_won_tiebreak_match = has_tiebreak
+  )
+
+winner_tb <- tiebreak_data %>%
+  transmute(match_id, match_date, player_id = winner_id,
+            tb_win = as.integer(winner_won_tiebreak_match),
+            had_tb = as.integer(has_tiebreak))
+
+loser_tb <- tiebreak_data %>%
+  transmute(match_id, match_date, player_id = loser_id,
+            tb_win = 0L,
+            had_tb = as.integer(has_tiebreak))
+
+tb_long <- bind_rows(winner_tb, loser_tb) %>%
+  arrange(match_date, match_id) %>%
+  group_by(player_id) %>%
+  arrange(match_date, match_id) %>%
+  mutate(
+    tb_matches_cum    = lag(cumsum(had_tb),           1, default = 0),
+    tb_wins_cum       = lag(cumsum(tb_win * had_tb),  1, default = 0),
+    tiebreak_win_rate = tb_wins_cum / pmax(tb_matches_cum, 1)
+  ) %>%
+  ungroup() %>%
+  select(match_id, player_id, tiebreak_win_rate)
+
+# Join tiebreak win rate into long_stats
+long_stats <- long_stats %>%
+  left_join(tb_long, by = c("match_id", "player_id"))
+```
+
+------------------------------------------------------------------------
+
+# 10. Head-to-Head Win Rate
+
+A player's historical record against a specific opponent may contain
+information beyond general ranking, particularly for top players who
+meet repeatedly. We compute cumulative H2H win rates using only matches
+that occurred strictly before the current match.
+
+```{r h2h, cache=TRUE}
+compute_h2h <- function(df) {
+  matches_h2h <- df %>%
+    select(match_id, match_date, winner_id, loser_id) %>%
+    arrange(match_date, match_id)
+
+  h2h_winner <- matches_h2h %>%
+    transmute(match_id, match_date, player_id = winner_id, opponent_id = loser_id,  won = 1L)
+  h2h_loser  <- matches_h2h %>%
+    transmute(match_id, match_date, player_id = loser_id,  opponent_id = winner_id, won = 0L)
+
+  bind_rows(h2h_winner, h2h_loser) %>%
+    arrange(match_date, match_id) %>%
+    group_by(player_id, opponent_id) %>%
+    mutate(
+      h2h_wins_before    = lag(cumsum(won),       1, default = 0),
+      h2h_matches_before = lag(row_number(),      1, default = 0),
+      h2h_win_rate       = h2h_wins_before / pmax(h2h_matches_before, 1)
+    ) %>%
+    ungroup() %>%
+    select(match_id, player_id, opponent_id, h2h_win_rate, h2h_matches_before)
+}
+
+cat("Computing H2H features...\n")
+h2h_stats <- compute_h2h(matches %>% mutate(match_id = row_number()))
+cat("Done.\n")
+```
+
+------------------------------------------------------------------------
+
+# 11. Build Final Wide Dataset
+
+## 11.1 Separate winner and loser stats
+
+After computing all rolling stats in long format, we separate them back
+into winner/loser perspectives so they can be joined to the match-level
+wide format.
+
+```{r separate-stats}
+winner_stats <- long_stats %>%
+  filter(won == 1L) %>%
+  select(match_id,
+         form_last5, form_last10, form_career,
+         avg_aces_per_match, avg_df_per_match,
+         avg_1stserve_pct, avg_hold_pct,
+         surface_win_rate, ace_rate_on_surface,
+         matches_last_30d, tiebreak_win_rate) %>%
+  rename_with(~ paste0("w_", .), -match_id)
+
+loser_stats <- long_stats %>%
+  filter(won == 0L) %>%
+  select(match_id,
+         form_last5, form_last10, form_career,
+         avg_aces_per_match, avg_df_per_match,
+         avg_1stserve_pct, avg_hold_pct,
+         surface_win_rate, ace_rate_on_surface,
+         matches_last_30d, tiebreak_win_rate) %>%
+  rename_with(~ paste0("l_", .), -match_id)
+```
+
+## 11.2 H2H joins
+
+```{r h2h-joins}
+raw_with_id <- matches %>% mutate(match_id = row_number())
+
+h2h_w <- h2h_stats %>%
+  inner_join(raw_with_id %>% select(match_id, winner_id),
+             by = c("match_id", "player_id" = "winner_id")) %>%
+  select(match_id, w_h2h_win_rate = h2h_win_rate, w_h2h_matches = h2h_matches_before)
+
+h2h_l <- h2h_stats %>%
+  inner_join(raw_with_id %>% select(match_id, loser_id),
+             by = c("match_id", "player_id" = "loser_id")) %>%
+  select(match_id, l_h2h_win_rate = h2h_win_rate, l_h2h_matches = h2h_matches_before)
+```
+
+## 11.3 Assemble wide dataset with difference features
+
+```{r wide-dataset}
+model_data_wide <- raw_with_id %>%
+  select(
+    match_id, match_date,
+    surface, surface_hard, surface_clay, surface_grass,
+    tourney_level_ord, round_ord,
+    winner_id, loser_id,
+    winner_rank, loser_rank,
+    winner_rank_points, loser_rank_points,
+    winner_age, loser_age,
+    winner_ht,  loser_ht,
+    starts_with("winner_north"), starts_with("winner_south"),
+    starts_with("winner_central"), winner_europe,
+    winner_russia_centralasia, winner_oceania,
+    winner_asia, winner_africa, winner_middleeast,
+    starts_with("loser_north"), starts_with("loser_south"),
+    starts_with("loser_central"), loser_europe,
+    loser_russia_centralasia, loser_oceania,
+    loser_asia, loser_africa, loser_middleeast
+  ) %>%
+  mutate(
+    year             = as.integer(format(match_date, "%Y")),
+    rank_diff        = loser_rank         - winner_rank,
+    rank_ratio       = winner_rank        / loser_rank,
+    age_diff         = winner_age         - loser_age,
+    ht_diff          = winner_ht          - loser_ht,
+    rank_points_diff = winner_rank_points - loser_rank_points
+  ) %>%
+  left_join(winner_stats, by = "match_id") %>%
+  left_join(loser_stats,  by = "match_id") %>%
+  left_join(h2h_w,        by = "match_id") %>%
+  left_join(h2h_l,        by = "match_id") %>%
+  mutate(
+    diff_form_last5        = w_form_last5         - l_form_last5,
+    diff_form_last10       = w_form_last10        - l_form_last10,
+    diff_surface_win_rate  = w_surface_win_rate   - l_surface_win_rate,
+    diff_avg_aces          = w_avg_aces_per_match - l_avg_aces_per_match,
+    diff_avg_df            = w_avg_df_per_match   - l_avg_df_per_match,
+    diff_1stserve_pct      = w_avg_1stserve_pct   - l_avg_1stserve_pct,
+    diff_hold_pct          = w_avg_hold_pct       - l_avg_hold_pct,
+    diff_tiebreak_win_rate = w_tiebreak_win_rate  - l_tiebreak_win_rate,
+    diff_matches_last_30d  = w_matches_last_30d   - l_matches_last_30d,
+    diff_h2h_win_rate      = w_h2h_win_rate       - l_h2h_win_rate
+  )
+```
+
+------------------------------------------------------------------------
+
+# 12. Reshape to Player Perspective
+
+## Why this step?
+
+At this point `model_data_wide` still encodes the "truth" — every row
+has `winner_*` and `loser_*` columns, so a model would trivially learn
+that whoever appears in the winner column wins.
+
+We convert each match into **two rows**: once from the winner's
+perspective (`did_win = 1`) and once from the loser's perspective
+(`did_win = 0`). All features are assigned from the focal player's point
+of view, and difference features are negated for the loser's row. This
+produces a perfectly balanced 50/50 target with no identity leakage.
+
+```{r player-perspective}
+player_perspective <- bind_rows(
+  # Winner's perspective
+  model_data_wide %>%
+    transmute(
+      match_id, match_date, year, surface,
+      surface_hard, surface_clay, surface_grass,
+      tourney_level_ord, round_ord,
+      player_rank          = winner_rank,
+      opponent_rank        = loser_rank,
+      player_rank_points   = winner_rank_points,
+      opponent_rank_points = loser_rank_points,
+      player_age           = winner_age,
+      opponent_age         = loser_age,
+      player_ht            = winner_ht,
+      opponent_ht          = loser_ht,
+      rank_diff, rank_ratio, age_diff, ht_diff, rank_points_diff,
+      player_form_last5         = w_form_last5,
+      opponent_form_last5       = l_form_last5,
+      diff_form_last5, diff_form_last10,
+      player_surface_win_rate   = w_surface_win_rate,
+      opponent_surface_win_rate = l_surface_win_rate,
+      diff_surface_win_rate,
+      player_avg_aces      = w_avg_aces_per_match,
+      opponent_avg_aces    = l_avg_aces_per_match,
+      diff_avg_aces,
+      player_hold_pct      = w_avg_hold_pct,
+      opponent_hold_pct    = l_avg_hold_pct,
+      diff_hold_pct,
+      player_1stserve_pct  = w_avg_1stserve_pct,
+      diff_1stserve_pct,
+      player_tiebreak_wr   = w_tiebreak_win_rate,
+      opponent_tiebreak_wr = l_tiebreak_win_rate,
+      diff_tiebreak_win_rate,
+      player_fatigue       = w_matches_last_30d,
+      opponent_fatigue     = l_matches_last_30d,
+      diff_matches_last_30d,
+      player_h2h_win_rate  = w_h2h_win_rate,
+      diff_h2h_win_rate,
+      did_win = 1L
+    ),
+
+  # Loser's perspective — negate all difference features
+  model_data_wide %>%
+    transmute(
+      match_id, match_date, year, surface,
+      surface_hard, surface_clay, surface_grass,
+      tourney_level_ord, round_ord,
+      player_rank          = loser_rank,
+      opponent_rank        = winner_rank,
+      player_rank_points   = loser_rank_points,
+      opponent_rank_points = winner_rank_points,
+      player_age           = loser_age,
+      opponent_age         = winner_age,
+      player_ht            = loser_ht,
+      opponent_ht          = winner_ht,
+      rank_diff            = -rank_diff,
+      rank_ratio           = 1 / rank_ratio,
+      age_diff             = -age_diff,
+      ht_diff              = -ht_diff,
+      rank_points_diff     = -rank_points_diff,
+      player_form_last5         = l_form_last5,
+      opponent_form_last5       = w_form_last5,
+      diff_form_last5           = -diff_form_last5,
+      diff_form_last10          = -diff_form_last10,
+      player_surface_win_rate   = l_surface_win_rate,
+      opponent_surface_win_rate = w_surface_win_rate,
+      diff_surface_win_rate     = -diff_surface_win_rate,
+      player_avg_aces      = l_avg_aces_per_match,
+      opponent_avg_aces    = w_avg_aces_per_match,
+      diff_avg_aces        = -diff_avg_aces,
+      player_hold_pct      = l_avg_hold_pct,
+      opponent_hold_pct    = w_avg_hold_pct,
+      diff_hold_pct        = -diff_hold_pct,
+      player_1stserve_pct  = l_avg_1stserve_pct,
+      diff_1stserve_pct    = -diff_1stserve_pct,
+      player_tiebreak_wr   = l_tiebreak_win_rate,
+      opponent_tiebreak_wr = w_tiebreak_win_rate,
+      diff_tiebreak_win_rate = -diff_tiebreak_win_rate,
+      player_fatigue       = l_matches_last_30d,
+      opponent_fatigue     = w_matches_last_30d,
+      diff_matches_last_30d = -diff_matches_last_30d,
+      player_h2h_win_rate  = l_h2h_win_rate,
+      diff_h2h_win_rate    = -diff_h2h_win_rate,
+      did_win = 0L
+    )
+) %>%
+  arrange(match_date, match_id) %>%
+  mutate(did_win = factor(did_win, levels = c(0, 1), labels = c("loss", "win")))
+
+# Verify balanced classes
+table(player_perspective$did_win)
+```
+
+------------------------------------------------------------------------
+
+# 13. Final Cleanup
+
+Extract month, then remove all columns that were only needed as
+intermediate computation steps and should not be present in the model
+input.
+
+```{r final-cleanup}
+player_perspective <- player_perspective %>%
+  mutate(month = as.integer(format(match_date, "%m"))) %>%
+  select(-any_of(c("surface", "match_id", "match_date",
+                   "winner_id", "loser_id", "score",
+                   "tourney_level", "round")))
+
+glimpse(player_perspective)
+cat("Final feature count:", ncol(player_perspective) - 1, "(excluding target)\n")
+```
+
+------------------------------------------------------------------------
+
+# 14. Missing Value Imputation
+
+Rolling features are `NA` for players in their first few career matches
+(before enough history exists to fill the window). We impute with the
+within-year median — this preserves temporal validity since we never use
+information from future years to fill early-career gaps.
+
+```{r imputation}
+cat("Missing values before imputation:\n")
+player_perspective %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything()) %>%
+  filter(value > 0) %>%
+  arrange(desc(value)) %>%
+  print()
+
+player_perspective <- player_perspective %>%
+  group_by(year) %>%
+  mutate(across(
+    where(is.numeric),
+    ~ if_else(is.na(.), median(., na.rm = TRUE), .)
+  )) %>%
+  ungroup()
+
+cat("Missing values after imputation:", sum(is.na(player_perspective)), "\n")
+```
+
+------------------------------------------------------------------------
+
+# 15. Train / Validation / Test Split
+
+We use a **temporal split** rather than random sampling. Randomly
+splitting would allow the model to train on 2023 matches and predict
+2020 matches — this would appear to work but would be meaningless in a
+real deployment scenario where you only predict future matches. Training
+on the past and evaluating on the future is the only valid approach for
+time-series data.
+
+```{r split}
+train_data <- player_perspective %>% filter(year <= 2022)
+val_data   <- player_perspective %>% filter(year == 2023)
+test_data  <- player_perspective %>% filter(year == 2024)
+
+cat("Train:", nrow(train_data), "rows —", nrow(train_data) / 2, "matches (2015–2022)\n")
+cat("Val:  ", nrow(val_data),   "rows —", nrow(val_data)   / 2, "matches (2023)\n")
+cat("Test: ", nrow(test_data),  "rows —", nrow(test_data)  / 2, "matches (2025)\n")
+```
+
+------------------------------------------------------------------------
+
+# 16. Feature Sets for Modelling Scenarios
+
+We define two feature partitions for Scenario 1. Each partition answers
+a different question when used to train the same set of models:
+
+-   **Context partition**: Can ranking, form, H2H, and fatigue alone
+    predict outcomes?
+-   **Serve partition**: Do serve-style statistics add predictive power
+    on top of rank?
+
+```{r feature-sets}
+# Partition 1: Pre-match context only (what you know before the match)
+context_features <- c(
+  "rank_diff", "rank_ratio", "rank_points_diff",
+  "player_age", "opponent_age", "ht_diff",
+  "diff_form_last5", "diff_form_last10",
+  "diff_surface_win_rate",
+  "diff_h2h_win_rate",
+  "diff_matches_last_30d",
+  "diff_tiebreak_win_rate",
+  "surface_hard", "surface_clay", "surface_grass",
+  "tourney_level_ord", "round_ord"
+)
+
+# Partition 2: Context + serve style features (does adding serve history help?)
+serve_features <- c(
+  "diff_avg_aces", "diff_avg_df",
+  "diff_hold_pct", "diff_1stserve_pct",
+  "player_avg_aces",    "opponent_avg_aces",
+  "player_hold_pct",    "opponent_hold_pct",
+  "player_1stserve_pct"
+)
+
+all_features <- union(context_features, serve_features)
+target       <- "did_win"
+
+cat("Context features:", length(context_features), "\n")
+cat("Serve features:  ", length(serve_features), "\n")
+cat("All features:    ", length(all_features), "\n")
+```
+
+------------------------------------------------------------------------
+
+# 17. Save Processed Data
+
+```{r save}
+dir.create("processed", recursive = TRUE, showWarnings = FALSE)
+
+write_csv(train_data,         "processed/train_data.csv")
+write_csv(val_data,           "processed/val_data.csv")
+write_csv(test_data,          "processed/test_data.csv")
+write_csv(player_perspective, "processed/full_model_data.csv")
+
+saveRDS(list(
+  context = context_features,
+  serve   = serve_features,
+  all     = all_features,
+  target  = target
+), "processed/feature_lists.rds")
+
+cat("Data saved to processed/\n")
+cat("Total engineered features:", length(all_features), "\n")
+```
