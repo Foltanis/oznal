@@ -1080,21 +1080,16 @@ a different question when used to train the same set of models:
     on top of rank?
 
 ```{r feature-sets}
-# Partition 1: Pre-match context only (what you know before the match)
-context_features <- c(
-  "rank_diff", "rank_ratio", "rank_points_diff",
-  "player_age", "opponent_age", "ht_diff",
+# all colnames
+colnms <- colnames(player_perspective)
+all_features <- setdiff(colnms, "did_win")
+
+history_features <- c(
   "diff_form_last5", "diff_form_last10",
   "diff_surface_win_rate",
   "diff_h2h_win_rate",
   "diff_matches_last_30d",
   "diff_tiebreak_win_rate",
-  "surface_hard", "surface_clay", "surface_grass",
-  "tourney_level_ord", "round_ord"
-)
-
-# Partition 2: Context + serve style features (does adding serve history help?)
-serve_features <- c(
   "diff_avg_aces", "diff_avg_df",
   "diff_hold_pct", "diff_1stserve_pct",
   "player_avg_aces",    "opponent_avg_aces",
@@ -1102,7 +1097,6 @@ serve_features <- c(
   "player_1stserve_pct"
 )
 
-all_features <- union(context_features, serve_features)
 target       <- "did_win"
 
 cat("Context features:", length(context_features), "\n")
@@ -1123,8 +1117,7 @@ write_csv(test_data,          "processed/test_data.csv")
 write_csv(player_perspective, "processed/full_model_data.csv")
 
 saveRDS(list(
-  context = context_features,
-  serve   = serve_features,
+  history = history_features,
   all     = all_features,
   target  = target
 ), "processed/feature_lists.rds")
