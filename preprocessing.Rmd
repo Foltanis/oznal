@@ -641,6 +641,7 @@ compute_player_rolling_stats <- function(df) {
 cat("Computing rolling player stats (this may take 1-2 minutes)...\n")
 long_stats <- compute_player_rolling_stats(long_data)
 cat("Done.\n")
+
 ```
 
 ## 8.2 Surface-specific win rate
@@ -1082,20 +1083,43 @@ a different question when used to train the same set of models:
 ```{r feature-sets}
 # all colnames
 colnms <- colnames(player_perspective)
+colnms
 all_features <- setdiff(colnms, "did_win")
 
 history_features <- c(
-  "diff_form_last5", "diff_form_last10",
+  # form
+  "player_form_last5",
+  "opponent_form_last5",
+  "diff_form_last5",
+  "diff_form_last10",
+  
+  # surface 
+  "player_surface_win_rate",
+  "opponent_surface_win_rate",
   "diff_surface_win_rate",
-  "diff_h2h_win_rate",
-  "diff_matches_last_30d",
+  
+  # serve 
+  "player_avg_aces",
+  "opponent_avg_aces",
+  "diff_avg_aces",
+  "player_1stserve_pct",
+  "diff_1stserve_pct",
+  "player_hold_pct",
+  "opponent_hold_pct",
+  "diff_hold_pct",
+
+  # other 
+  "player_tiebreak_wr",
+  "opponent_tiebreak_wr",
   "diff_tiebreak_win_rate",
-  "diff_avg_aces", "diff_avg_df",
-  "diff_hold_pct", "diff_1stserve_pct",
-  "player_avg_aces",    "opponent_avg_aces",
-  "player_hold_pct",    "opponent_hold_pct",
-  "player_1stserve_pct"
+  "player_fatigue",
+  "opponent_fatigue",
+  "diff_matches_last_30d",
+  "player_h2h_win_rate",
+  "diff_h2h_win_rate"
 )
+
+main_features <- setdiff(all_features, history_features)
 
 target       <- "did_win"
 
@@ -1118,6 +1142,7 @@ write_csv(player_perspective, "processed/full_model_data.csv")
 
 saveRDS(list(
   history = history_features,
+  main    = main_features,
   all     = all_features,
   target  = target
 ), "processed/feature_lists.rds")
