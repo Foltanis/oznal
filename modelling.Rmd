@@ -36,6 +36,7 @@ library(xgboost)
 library(pROC)         # ROC curves
 library(vip)          # variable importance plots
 library(corrplot)
+library(jsonlite)
 
 set.seed(12)
 ```
@@ -540,6 +541,38 @@ importance_comparison %>%
   labs(title = "Feature Importance Heatmap Across Methods",
        subtitle = "Features consistent across both method families are most robust",
        x = "", y = "", fill = "Normalised\nImportance")
+```
+
+```{r save-models and data}
+
+# create models directory if it doesn't exist
+if (!dir.exists("models")) {
+  dir.create("models")
+}
+
+# Save all model objects
+saveRDS(lr_A,  "models/lr_partition_A.rds")
+saveRDS(lr_B,  "models/lr_partition_B.rds")
+saveRDS(rf_A,  "models/rf_partition_A.rds")
+saveRDS(rf_B,  "models/rf_partition_B.rds")
+xgb.save(xgb_A, "models/xgb_partition_A.model")
+xgb.save(xgb_B, "models/xgb_partition_B.model")
+
+# Save metrics with timestamp so you never lose a run
+timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
+
+write_csv(all_metrics,
+  paste0("models/val_metrics_", timestamp, ".csv"))
+#write_csv(test_metrics,
+ # paste0("models/test_metrics_", timestamp, ".csv"))
+
+# Save feature importance tables
+write_csv(lr_coefs,  "models/importance_lr.csv")
+write_csv(rf_imp,    "models/importance_rf.csv")
+write_csv(xgb_imp,   "models/importance_xgb.csv")
+write_csv(importance_comparison, "models/importance_comparison.csv")
+
+cat("All models and metrics saved to models/\n")
 ```
 
 ------------------------------------------------------------------------

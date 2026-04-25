@@ -1008,6 +1008,7 @@ intermediate computation steps and should not be present in the model
 input.
 
 ```{r final-cleanup}
+# player perspective from better player
 player_perspective <- player_perspective %>%
   mutate(month = as.integer(format(match_date, "%m"))) %>%
   select(-any_of(c("surface", "match_id", "match_date",
@@ -1069,6 +1070,24 @@ cat("Test: ", nrow(test_data),  "rows —", nrow(test_data)  / 2, "matches (2025
 ```
 
 ------------------------------------------------------------------------
+```{r split}
+# Correlation matrix of numeric features
+num_features <- train_data %>% select(all_of(partition_B)) %>%
+  select(where(is.numeric))
+
+cor_mat <- cor(num_features, use = "pairwise.complete.obs")
+
+corrplot(cor_mat,
+         method  = "color",
+         type    = "upper",
+         tl.cex  = 0.6,
+         tl.col  = "black",
+         addCoef.col = "black",
+         number.cex  = 0.4,
+         number.digits = 2,
+         diag    = FALSE,
+         title   = "Feature correlation matrix — Partition B")
+```
 
 # 16. Feature Sets for Modelling Scenarios
 
