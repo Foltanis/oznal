@@ -29,6 +29,8 @@ knitr::opts_chunk$set(
 
 ```{r libraries}
 library(tidyverse)
+library(dplyr)
+library(magrittr)
 library(caret)
 library(glmnet)       # logistic regression with regularization
 library(randomForest)
@@ -37,8 +39,11 @@ library(pROC)         # ROC curves
 library(vip)          # variable importance plots
 library(corrplot)
 library(jsonlite)
+library(factoextra) # for nice PCA plots
 
 set.seed(12)
+
+
 ```
 
 ------------------------------------------------------------------------
@@ -575,6 +580,591 @@ write_csv(importance_comparison, "models/importance_comparison.csv")
 cat("All models and metrics saved to models/\n")
 ```
 
+# Lasso regression for feature selection
+
+```{r lasso}
+# Lasso on full feature set
+cv_lasso <- cv.glmnet(
+  d_train_B$X, d_train_B$y,
+  family = "binomial",
+  alpha  = 1,          # alpha=1 = lasso, alpha=0 = ridge
+  nfolds = 5
+)
+
+coefs <- coef(cv_lasso, s = "lambda.min")
+
+lasso_coefs <- data.frame(
+  feature = rownames(coefs),
+  coefficient = coefs[,1]
+)
+
+lasso_coefs <- lasso_coefs %>%
+  dplyr::filter(coefficient != 0, feature != "(Intercept)")
+
+# sort by coeficient magnitude
+lasso_coefs <- lasso_coefs %>%
+  arrange(desc(abs(coefficient)))
+
+# Apply threshold to lasso selected features
+lasso_coefs %>%
+  mutate(
+    feature   = fct_reorder(feature, abs(coefficient)),
+    direction = if_else(coefficient > 0, "Positive", "Negative")
+  ) %>%
+  ggplot(aes(x = feature, y = coefficient, fill = direction)) +
+  geom_col() +
+  geom_hline(yintercept =  0.05, linetype = "dashed", color = "grey40") +
+  geom_hline(yintercept = -0.05, linetype = "dashed", color = "grey40") +
+  coord_flip() +
+  scale_fill_manual(values = c("Positive" = "steelblue", "Negative" = "tomato")) +
+  theme_minimal() +
+  labs(title = "Lasso Coefficients with threshold lines (±0.05)",
+       x = "", y = "Coefficient", fill = "Direction")
+
+threshold <- 0.05  # defensible: removes features with negligible effect
+
+lasso_final <- lasso_coefs %>%
+  filter(abs(coefficient) >= threshold) %>%
+  arrange(desc(abs(coefficient)))
+
+cat("Features after threshold:", nrow(lasso_final), "\n")
+lasso_final
+
+# Extract just the feature names for modelling
+lasso_selected_features <- lasso_coefs %>%
+  filter(abs(coefficient) >= threshold) %>%
+  pull(feature)
+```
+
+# PCA for dimensionality reduction
+
+```{r PCA}
+# ── 1. Fit PCA on training set only ──────────────────────────────────────────
+# Scale is critical — PCA is sensitive to feature scale and your features
+# have very different ranges (rank_diff in hundreds, percentages in 0-1)
+
+pca_model <- prcomp(
+  train_data %>%
+    select(all_of(partition_B)) %>%
+    mutate(across(everything(), as.numeric)),
+  center = TRUE,
+  scale. = TRUE
+)
+
+# ── 2. How many components to keep? ──────────────────────────────────────────
+# Scree plot — look for the "elbow"
+fviz_eig(pca_model,
+         addlabels = TRUE,
+         ncp       = 20,
+         main      = "Scree Plot — Variance explained per component")
+
+# Cumulative variance table
+cumvar <- tibble(
+  component   = 1:length(pca_model$sdev),
+  variance    = pca_model$sdev^2 / sum(pca_model$sdev^2),
+  cum_variance = cumsum(variance)
+)
+
+# Find cutoffs
+cat("Components for 80% variance:", which(cumvar$cum_variance >= 0.80)[1], "\n")
+cat("Components for 90% variance:", which(cumvar$cum_variance >= 0.90)[1], "\n")
+cat("Components for 95% variance:", which(cumvar$cum_variance >= 0.95)[1], "\n")
+
+# Plot cumulative variance
+cumvar %>%
+  filter(component <= 30) %>%
+  ggplot(aes(x = component, y = cum_variance)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "steelblue", size = 2) +
+  geom_hline(yintercept = c(0.80, 0.90, 0.95),
+             linetype = "dashed", color = "grey40") +
+  annotate("text", x = 25, y = 0.81, label = "80%", color = "grey40") +
+  annotate("text", x = 25, y = 0.91, label = "90%", color = "grey40") +
+  annotate("text", x = 25, y = 0.96, label = "95%", color = "grey40") +
+  theme_minimal() +
+  labs(title = "Cumulative variance explained by PCA components",
+       x = "Number of components", y = "Cumulative variance")
+
+# Choose threshold — 95% is standard, but if it requires many components
+# consider 90% for a cleaner model
+n_components <- which(cumvar$cum_variance >= 0.9)[1]
+cat("Using", n_components, "components\n")
+
+# ── 3. What does each component represent? ───────────────────────────────────
+# Loading plot for PC1 and PC2 — shows which original features drive each component
+fviz_contrib(pca_model, choice = "var", axes = 1, top = 15,
+             title = "PC1 — Feature contributions")
+
+fviz_contrib(pca_model, choice = "var", axes = 2, top = 15,
+             title = "PC2 — Feature contributions")
+
+# Biplot — visualise first two components with feature directions
+fviz_pca_biplot(pca_model,
+                geom.ind = "point",
+                pointsize = 0.5,
+                alpha.ind = 0.3,
+                col.var   = "contrib",
+                gradient.cols = c("grey", "steelblue", "red"),
+                repel   = TRUE,
+                title   = "PCA Biplot — PC1 vs PC2")
+
+# ── 4. Transform all splits using training PCA ───────────────────────────────
+# Critical: fit PCA only on train, apply same transformation to val and test
+# Never refit PCA on val/test — that would use future information
+
+transform_pca <- function(data, pca_model, n_comp, features) {
+  data %>%
+    select(all_of(features)) %>%
+    mutate(across(everything(), as.numeric)) %>%
+    predict(pca_model, newdata = .) %>%
+    as_tibble() %>%
+    select(1:n_comp)
+}
+
+train_pca <- transform_pca(train_data, pca_model, n_components, partition_B)
+val_pca   <- transform_pca(val_data,   pca_model, n_components, partition_B)
+test_pca  <- transform_pca(test_data,  pca_model, n_components, partition_B)
+
+# Add target back
+train_pca$did_win <- train_data$did_win
+val_pca$did_win   <- val_data$did_win
+test_pca$did_win  <- test_data$did_win
+
+cat("PCA training set dimensions:", nrow(train_pca), "×", ncol(train_pca) - 1, "\n")
+
+```
+# lasso and pca models 
+
+```{r logistic-regression2}
+# ── Partition lasso ──────────────────────────────────────────────────────────────
+d_train_lasso <- prepare_data(train_data, lasso_selected_features)
+d_val_lasso   <- prepare_data(val_data,   lasso_selected_features)
+
+# Cross-validated lambda selection on training set
+cv_lr_lasso <- cv.glmnet(
+  d_train_lasso$X, d_train_lasso$y,
+  family  = "binomial",
+  alpha   = 0,           # alpha=0 = ridge, alpha=1 = lasso
+  nfolds  = 5,
+  type.measure = "class"
+)
+
+lr_lasso <- glmnet(
+  d_train_lasso$X, d_train_lasso$y,
+  family = "binomial",
+  alpha  = 0,
+  lambda = cv_lr_lasso$lambda.min
+)
+
+pred_prob_lr_lasso  <- predict(lr_lasso, d_val_lasso$X, type = "response")[, 1]
+pred_class_lr_lasso <- factor(if_else(pred_prob_lr_lasso > 0.5, "win", "loss"),
+                           levels = c("loss", "win"))
+
+metrics_lr_lasso <- eval_metrics(pred_class_lr_lasso, pred_prob_lr_lasso,
+                              d_val_lasso$y, "LR — Lasso")
+
+# ── Partition pca ──────────────────────────────────────────────────────────────
+# create string vector from PCA1 to PCA22
+pca_features_names <- paste0("PC", 1:n_components)
+
+d_train_pca <- prepare_data(train_pca, pca_features_names)
+d_val_pca   <- prepare_data(val_pca,   pca_features_names)
+
+cv_lr_pca <- cv.glmnet(
+  d_train_pca$X, d_train_pca$y,
+  family = "binomial",
+  alpha  = 0,
+  nfolds = 5,
+  type.measure = "class"
+)
+
+lr_pca <- glmnet(
+  d_train_pca$X, d_train_pca$y,
+  family = "binomial",
+  alpha  = 0,
+  lambda = cv_lr_pca$lambda.min
+)
+
+pred_prob_lr_pca  <- predict(lr_pca, d_val_pca$X, type = "response")[, 1]
+pred_class_lr_pca <- factor(if_else(pred_prob_lr_pca > 0.5, "win", "loss"),
+                           levels = c("loss", "win"))
+
+metrics_lr_pca <- eval_metrics(pred_class_lr_pca, pred_prob_lr_pca,
+                              d_val_pca$y, "LR — PCA")
+
+# ── Coefficient plot (Partition B) ───────────────────────────────────────────
+# Lasso partition coefficients
+coef(lr_lasso) %>%
+  as.matrix() %>% as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  rename(coefficient = s0) %>%
+  filter(feature != "(Intercept)") %>%
+  mutate(feature    = fct_reorder(feature, abs(coefficient)),
+         direction  = if_else(coefficient > 0, "Positive", "Negative")) %>%
+  ggplot(aes(x = feature, y = coefficient, fill = direction)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("Positive" = "steelblue", "Negative" = "tomato")) +
+  theme_minimal() +
+  labs(title = "LR Coefficients — Lasso partition",
+       x = "", y = "Coefficient (ridge-penalised)", fill = "Direction")
+
+# PCA partition: coefficient per component with original feature context
+coef(lr_pca) %>%
+  as.matrix() %>% as.data.frame() %>%
+  rownames_to_column("component") %>%
+  rename(coefficient = s0) %>%
+  filter(component != "(Intercept)") %>%
+  mutate(component = fct_reorder(component, abs(coefficient)),
+         direction = if_else(coefficient > 0, "Positive", "Negative")) %>%
+  ggplot(aes(x = component, y = coefficient, fill = direction)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("Positive" = "steelblue", "Negative" = "tomato")) +
+  theme_minimal() +
+  labs(title = "LR Coefficients — PCA partition",
+       subtitle = "Each bar = one principal component (not directly interpretable as original features)",
+       x = "", y = "Coefficient", fill = "Direction")
+```
+
+------------------------------------------------------------------------
+
+# Random Forest
+
+```{r random-forest2, cache=TRUE}
+# ── lasso ──────────────────────────────────────────────────────────────
+rf_lasso <- randomForest(
+  x          = train_data %>% select(all_of(lasso_selected_features)) %>%
+                 mutate(across(everything(), as.numeric)),
+  y          = train_data$did_win,
+  ntree      = 500,
+  mtry       = floor(sqrt(length(lasso_selected_features))),
+  importance = TRUE
+)
+
+pred_class_rf_lasso <- predict(rf_lasso,
+  val_data %>% select(all_of(lasso_selected_features)) %>%
+    mutate(across(everything(), as.numeric)))
+pred_prob_rf_lasso  <- predict(rf_lasso,
+  val_data %>% select(all_of(lasso_selected_features)) %>%
+    mutate(across(everything(), as.numeric)),
+  type = "prob")[, "win"]
+
+metrics_rf_lasso <- eval_metrics(pred_class_rf_lasso, pred_prob_rf_lasso,
+                                  val_data$did_win, "RF — Lasso")
+
+# ── PCA partition ─────────────────────────────────────────────────────────────
+
+rf_pca <- randomForest(
+  x          = d_train_pca$X,
+  y          = d_train_pca$y,
+  ntree      = 500,
+  mtry       = floor(sqrt(n_components)),
+  importance = TRUE
+)
+
+pred_class_rf_pca <- predict(rf_pca, d_val_pca$X)
+pred_prob_rf_pca  <- predict(rf_pca, d_val_pca$X,
+  type = "prob")[, "win"]
+
+metrics_rf_pca <- eval_metrics(pred_class_rf_pca, pred_prob_rf_pca,
+                                val_data$did_win, "RF — PCA")
+
+# ── Feature importance plots ──────────────────────────────────────────────────
+importance(rf_lasso, type = 1) %>%
+  as.data.frame() %>% rownames_to_column("feature") %>%
+  rename(importance = MeanDecreaseAccuracy) %>%
+  arrange(desc(importance)) %>%
+  mutate(feature = fct_reorder(feature, importance)) %>%
+  ggplot(aes(x = feature, y = importance)) +
+  geom_col(fill = "forestgreen") + coord_flip() + theme_minimal() +
+  labs(title = "RF Feature Importance — Lasso partition",
+       x = "", y = "Mean Decrease Accuracy")
+
+# For PCA: importance is per component — map back to original features via loadings
+rf_pca_imp <- importance(rf_pca, type = 1) %>%
+  as.data.frame() %>% rownames_to_column("component") %>%
+  rename(importance = MeanDecreaseAccuracy)
+
+# Weighted contribution of original features through PCA components
+pca_loadings_df <- pca_model$rotation[, 1:n_components] %>%
+  as.data.frame() %>% rownames_to_column("feature")
+
+original_feature_importance <- pca_loadings_df %>%
+  pivot_longer(-feature, names_to = "component", values_to = "loading") %>%
+  left_join(rf_pca_imp, by = "component") %>%
+  mutate(weighted_contribution = loading^2 * importance) %>%
+  group_by(feature) %>%
+  summarise(total_contribution = sum(weighted_contribution, na.rm = TRUE)) %>%
+  arrange(desc(total_contribution))
+
+original_feature_importance %>%
+  slice_head(n = 15) %>%
+  mutate(feature = fct_reorder(feature, total_contribution)) %>%
+  ggplot(aes(x = feature, y = total_contribution)) +
+  geom_col(fill = "forestgreen", alpha = 0.8) + coord_flip() + theme_minimal() +
+  labs(title = "RF — Original feature importance projected back from PCA",
+       subtitle = "Weighted by PC importance × loading squared",
+       x = "", y = "Weighted contribution")
+```
+
+------------------------------------------------------------------------
+
+# Gradient Boosting (XGBoost)
+
+```{r xgboost2, cache=TRUE}
+X_train_lasso <- train_data %>% select(all_of(lasso_selected_features)) %>%
+  mutate(across(everything(), as.numeric)) %>% as.matrix()
+X_val_lasso   <- val_data   %>% select(all_of(lasso_selected_features)) %>%
+  mutate(across(everything(), as.numeric)) %>% as.matrix()
+
+dtrain_lasso <- xgb.DMatrix(data = X_train_lasso, label = y_train_num)
+dval_lasso   <- xgb.DMatrix(data = X_val_lasso,   label = y_val_num)
+
+y_train_num <- as.integer(train_data$did_win == "win")
+y_val_num   <- as.integer(val_data$did_win   == "win")
+
+# ── lasso  ──────────────────────────────────────────────────────────
+
+xgb_lasso <- xgb.train(
+  params    = params,
+  data      = dtrain_lasso,
+  nrounds   = 300,
+  watchlist = list(val = dval_lasso),
+  early_stopping_rounds = 20,   # stop if no improvement for 20 rounds
+  verbose   = 0
+)
+
+pred_prob_xgb_lasso  <- predict(xgb_lasso, dval_lasso)
+pred_class_xgb_lasso <- factor(if_else(pred_prob_xgb_lasso > 0.5, "win", "loss"),
+                                 levels = c("loss", "win"))
+metrics_xgb_lasso <- eval_metrics(pred_class_xgb_lasso, pred_prob_xgb_lasso,
+                                   val_data$did_win, "XGB — Lasso")
+
+# ── pca ──────────────────────────────────────────────────────────────
+X_train_pca_xgb <- as.matrix(d_train_pca$X)
+X_val_pca_xgb   <- as.matrix(d_val_pca$X)
+
+dtrain_pca <- xgb.DMatrix(
+  data  = X_train_pca_xgb,
+  label = y_train_num
+)
+
+dval_pca <- xgb.DMatrix(
+  data  = X_val_pca_xgb,
+  label = y_val_num
+)
+
+xgb_pca <- xgb.train(
+  params    = params,
+  data      = dtrain_pca,
+  nrounds   = 300,
+  watchlist = list(val = dval_pca),
+  early_stopping_rounds = 20,
+  verbose   = 0
+)
+
+pred_prob_xgb_pca  <- predict(xgb_pca, dval_pca)
+pred_class_xgb_pca <- factor(if_else(pred_prob_xgb_pca > 0.5, "win", "loss"),
+                               levels = c("loss", "win"))
+metrics_xgb_pca <- eval_metrics(pred_class_xgb_pca, pred_prob_xgb_pca,
+                                 val_data$did_win, "XGB — PCA")
+
+# ── Feature importance plot ───────────────────────────────────────────────────
+# ── Importance plots ──────────────────────────────────────────────────────────
+xgb.importance(model = xgb_lasso) %>%
+  as_tibble() %>% slice_head(n = 15) %>%
+  mutate(Feature = fct_reorder(Feature, Gain)) %>%
+  ggplot(aes(x = Feature, y = Gain)) +
+  geom_col(fill = "darkorange") + coord_flip() + theme_minimal() +
+  labs(title = "XGBoost Importance — Lasso partition",
+       x = "", y = "Gain")
+
+xgb.importance(model = xgb_pca) %>%
+  as_tibble() %>% slice_head(n = 15) %>%
+  mutate(Feature = fct_reorder(Feature, Gain)) %>%
+  ggplot(aes(x = Feature, y = Gain)) +
+  geom_col(fill = "darkorange") + coord_flip() + theme_minimal() +
+  labs(title = "XGBoost Importance — PCA partition (components)",
+       subtitle = "Component names not directly interpretable — see loading plot above",
+       x = "", y = "Gain")
+```
+# 9. Results Comparison
+
+## 9.1 Metrics table
+
+```{r results-table}
+all_metrics <- bind_rows(
+  metrics_lr_lasso,  metrics_lr_pca,
+  metrics_rf_lasso,  metrics_rf_pca,
+  metrics_xgb_lasso, metrics_xgb_pca
+)
+
+all_metrics %>%
+  knitr::kable(caption = "Validation set — all models and partitions")
+```
+
+## 9.2 Accuracy comparison plot
+
+```{r accuracy-plot}
+all_metrics %>%
+  separate(model, into = c("method", "partition"), sep = " — ") %>%
+  ggplot(aes(x = method, y = accuracy, fill = partition)) +
+  geom_col(position = "dodge") +
+  geom_hline(yintercept = rank_baseline$acc,  linetype = "dashed",
+             color = "red",  linewidth = 0.8) +
+  annotate("text", x = 0.6, y = rank_baseline$acc + 0.005,
+           label = "Rank heuristic baseline", color = "blue", size = 3) +
+  scale_fill_manual(values = c("Lasso" = "steelblue", "PCA" = "forestgreen")) +
+  theme_minimal() +
+  labs(title = "Validation Accuracy — Lasso vs PCA feature space",
+       x = "Method", y = "Accuracy", fill = "Partition") +
+  ylim(0.45, 0.82)
+```
+
+## 9.3 ROC curves
+
+```{r roc-curves}
+rocs <- list(
+  "LR  Lasso" = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_lr_lasso,  quiet = TRUE),
+  "RF  Lasso" = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_rf_lasso,  quiet = TRUE),
+  "XGB Lasso" = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_xgb_lasso, quiet = TRUE),
+  "LR  PCA"   = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_lr_pca,    quiet = TRUE),
+  "RF  PCA"   = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_rf_pca,    quiet = TRUE),
+  "XGB PCA"   = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_xgb_pca,   quiet = TRUE)
+)
+
+colors <- c("steelblue", "forestgreen", "darkorange",
+            "steelblue4", "darkgreen", "orangered")
+
+plot(rocs[[1]], col = colors[1], lwd = 2,
+     main = "ROC Curves — Lasso (solid) vs PCA (dashed)")
+for (i in 2:3) plot(rocs[[i]], col = colors[i], lwd = 2, add = TRUE)
+for (i in 4:6) plot(rocs[[i]], col = colors[i], lwd = 2,
+                    lty = 2, add = TRUE)
+abline(a = 0, b = 1, lty = 3, col = "grey")
+legend("bottomright", cex = 0.8,
+       legend = paste0(names(rocs), " AUC=",
+                       sapply(rocs, function(r) round(auc(r), 3))),
+       col    = colors,
+       lty    = c(1,1,1,2,2,2),
+       lwd    = 2)
+```
+
+## 9.4 Cross-model feature importance comparison (Lasso partition)
+
+Features that appear important across all three methods are the most robust predictors.
+This comparison is only meaningful for the lasso partition — PCA components are not
+directly comparable across models since they represent the same mathematical transformation.
+
+```{r importance-comparison}
+lr_imp <- coef(lr_lasso) %>%
+  as.matrix() %>% as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  rename(coefficient = s0) %>%
+  filter(feature != "(Intercept)") %>%
+  mutate(imp_lr = abs(coefficient) / max(abs(coefficient))) %>%
+  select(feature, imp_lr)
+
+rf_imp_df <- importance(rf_lasso, type = 1) %>%
+  as.data.frame() %>% rownames_to_column("feature") %>%
+  rename(importance = MeanDecreaseAccuracy) %>%
+  mutate(imp_rf = importance / max(importance)) %>%
+  select(feature, imp_rf)
+
+xgb_imp_df <- xgb.importance(model = xgb_lasso) %>%
+  as_tibble() %>%
+  mutate(imp_xgb = Gain / max(Gain)) %>%
+  select(feature = Feature, imp_xgb)
+
+importance_comparison <- lr_imp %>%
+  full_join(rf_imp_df,  by = "feature") %>%
+  full_join(xgb_imp_df, by = "feature") %>%
+  mutate(across(starts_with("imp_"), ~ replace_na(., 0)),
+         avg_importance = (imp_lr + imp_rf + imp_xgb) / 3) %>%
+  arrange(desc(avg_importance))
+
+importance_comparison %>%
+  knitr::kable(digits = 3,
+               caption = "Normalised feature importance — Lasso partition, all three methods")
+
+importance_comparison %>%
+  pivot_longer(c(imp_lr, imp_rf, imp_xgb),
+               names_to = "method", values_to = "importance") %>%
+  mutate(
+    feature = fct_reorder(feature, avg_importance),
+    method  = recode(method,
+                     "imp_lr"  = "Logistic Regression",
+                     "imp_rf"  = "Random Forest",
+                     "imp_xgb" = "XGBoost")
+  ) %>%
+  ggplot(aes(x = method, y = feature, fill = importance)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient(low = "white", high = "steelblue") +
+  theme_minimal() +
+  labs(title = "Feature Importance Heatmap — Lasso partition",
+       subtitle = "Features dark across all three methods = robust predictors",
+       x = "", y = "", fill = "Normalised\nImportance")
+```
+
+```{r save-models and data}
+
+# create models directory if it doesn't exist
+if (!dir.exists("models")) {
+  dir.create("models")
+}
+
+# Save all model objects
+saveRDS(lr_,  "models/lr_partition_A.rds")
+saveRDS(lr_B,  "models/lr_partition_B.rds")
+saveRDS(rf_A,  "models/rf_partition_A.rds")
+saveRDS(rf_B,  "models/rf_partition_B.rds")
+xgb.save(xgb_A, "models/xgb_partition_A.model")
+xgb.save(xgb_B, "models/xgb_partition_B.model")
+
+# Save metrics with timestamp so you never lose a run
+timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
+
+write_csv(all_metrics,
+  paste0("models/val_metrics_", timestamp, ".csv"))
+#write_csv(test_metrics,
+ # paste0("models/test_metrics_", timestamp, ".csv"))
+
+# Save feature importance tables
+write_csv(lr_coefs,  "models/importance_lr.csv")
+write_csv(rf_imp,    "models/importance_rf.csv")
+write_csv(xgb_imp,   "models/importance_xgb.csv")
+write_csv(importance_comparison, "models/importance_comparison.csv")
+
+
+# Save all model objects
+saveRDS(lr_lasso,  "models/lasso_pca/lr_partition_A.rds")
+saveRDS(lr_pca,  "models/lasso_pca/lr_partition_B.rds")
+saveRDS(rf_lasso,  "models/lasso_pca/rf_partition_A.rds")
+saveRDS(rf_pca,  "models/lasso_pca/rf_partition_B.rds")
+xgb.save(xgb_lasso, "models/lasso_pca/xgb_partition_A.model")
+xgb.save(xgb_pca, "models/lasso_pca/xgb_partition_B.model")
+
+# Save metrics with timestamp so you never lose a run
+timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
+
+write_csv(all_metrics,
+  paste0("models/lasso_pca/val_metrics_", timestamp, ".csv"))
+#write_csv(test_metrics,
+ # paste0("models/test_metrics_", timestamp, ".csv"))
+
+# Save feature importance tables
+write_csv(lr_coefs,  "models/lasso_pca/importance_lr.csv")
+write_csv(rf_imp,    "models/lasso_pca/importance_rf.csv")
+write_csv(xgb_imp,   "models/lasso_pca/importance_xgb.csv")
+write_csv(importance_comparison, "models/importance_comparison.csv")
+
+cat("All models and metrics saved\n")
+```
 ------------------------------------------------------------------------
 
 # 9. Final Evaluation on Test Set
