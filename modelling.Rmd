@@ -708,6 +708,54 @@ fviz_pca_biplot(pca_model,
                 repel   = TRUE,
                 title   = "PCA Biplot — PC1 vs PC2")
 
+# Zobraz rovnicu pre konkrétne PC
+print_pc_equation <- function(pca_model, pc_num, top_n = 10) {
+  loadings <- pca_model$rotation[, pc_num] %>%
+    as.data.frame() %>%
+    rownames_to_column("feature") %>%
+    rename(weight = ".") %>%
+    arrange(desc(abs(weight))) %>%
+    slice_head(n = top_n)
+  
+  cat("\n══ PC", pc_num, "equation (top", top_n, "features) ══\n")
+  cat("PC", pc_num, "=\n")
+  for (i in 1:nrow(loadings)) {
+    sign <- if_else(loadings$weight[i] >= 0, "+", "")
+    cat(sprintf("  %s%.4f × %s\n", sign, loadings$weight[i], loadings$feature[i]))
+  }
+  cat("  + ... (remaining features with smaller weights)\n")
+  
+  loadings
+}
+
+# Zobraz prvé 3 PC
+for (i in 1:26) {
+  print_pc_equation(pca_model, pc_num = i, top_n = 8)
+}
+
+# Vizualizácia pre PC1 až PC4 vedľa seba
+pca_model$rotation[, 1:4] %>%
+  as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  pivot_longer(-feature, names_to = "component", values_to = "loading") %>%
+  group_by(component) %>%
+  slice_max(abs(loading), n = 10) %>%
+  ungroup() %>%
+  mutate(
+    feature   = tidytext::reorder_within(feature, abs(loading), component),
+    direction = if_else(loading > 0, "Positive", "Negative")
+  ) %>%
+  ggplot(aes(x = feature, y = loading, fill = direction)) +
+  geom_col() +
+  tidytext::scale_x_reordered() +
+  coord_flip() +
+  facet_wrap(~ component, scales = "free_y") +
+  scale_fill_manual(values = c("Positive" = "steelblue", "Negative" = "tomato")) +
+  theme_minimal() +
+  labs(title = "PCA — Top feature weights per component",
+       subtitle = "Each panel shows the equation for one principal component",
+       x = "", y = "Loading (weight)", fill = "Direction")
+
 # ── 4. Transform all splits using training PCA ───────────────────────────────
 # Critical: fit PCA only on train, apply same transformation to val and test
 # Never refit PCA on val/test — that would use future information
