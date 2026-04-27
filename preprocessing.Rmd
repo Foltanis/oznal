@@ -1067,39 +1067,308 @@ table(player_perspective$did_win)
 # Balanced classes confirmed — no need for class weights or oversampling
 ```
 
-## 15.2 Correlation matrix
+## 15.2 Association analysis by feature type
 
-High correlation between features inflates variance of LR coefficients
-and makes individual coefficients unreliable. This motivates Ridge
-(L2) regularisation and explains why Lasso may zero out redundant
-features. Tree-based models are unaffected by multicollinearity.
+Different variable types require different association measures.
+Applying Pearson correlation to binary or ordinal features violates
+the assumption of continuous, approximately normal marginals and can
+produce misleading coefficients. We split the analysis accordingly:
 
-```{r eda-correlation, fig.width=12, fig.height=10}
-num_features <- player_perspective %>%
-  select(where(is.numeric)) %>%
-  select(-year, -month)
+- **Continuous × Continuous** — Pearson correlation
+- **Continuous × Binary** — point-biserial correlation (= Pearson with 0/1 coding, but the interpretation differs)
+- **Binary × Binary** — Cramér's V (chi-squared based, bounded 0–1)
+- **Ordinal × other** — Spearman rank correlation (respects ordering without assuming linearity)
 
-cor_mat <- cor(num_features, use = "pairwise.complete.obs")
+```{r feature-type-classification}
+binary_features <- c("surface_hard", "surface_clay", "surface_grass")
+ordinal_features <- c("tourney_level_ord", "round_ord")
 
-corrplot(cor_mat,
+model_feature_names <- player_perspective %>%
+  select(where(is.numeric), -year, -month) %>%
+  names()
+
+continuous_features <- setdiff(model_feature_names,
+                               c(binary_features, ordinal_features))
+
+cat("Binary features  (", length(binary_features), "):",
+    paste(binary_features, collapse = ", "), "\n")
+cat("Ordinal features (", length(ordinal_features), "):",
+    paste(ordinal_features, collapse = ", "), "\n")
+cat("Continuous features (", length(continuous_features), "):",
+    length(continuous_features), "total\n")
+```
+
+### 15.2.1 Continuous × Continuous — Pearson correlation
+
+```{r corr-continuous, fig.width=14, fig.height=12}
+cont_data <- player_perspective %>% select(all_of(continuous_features))
+cor_cont <- cor(cont_data, use = "pairwise.complete.obs")
+
+corrplot(cor_cont,
+         method  = "color",
+         type    = "upper",
+         tl.cex  = 0.5,
+         tl.col  = "black",
+         addCoef.col = "black",
+         number.cex  = 0.25,
+         number.digits = 2,
+         diag    = FALSE,
+         title   = "Pearson correlation — continuous features",
+         mar     = c(0, 0, 2, 0))
+```
+
+### 15.2.2 Continuous × Binary — point-biserial correlation
+
+Point-biserial correlation is mathematically equivalent to Pearson
+applied to a continuous variable and a dichotomous (0/1) variable.
+It measures how much the continuous feature's mean differs between
+the two groups defined by the binary feature.
+
+```{r corr-pointbiserial}
+pb_results <- expand.grid(
+  continuous = continuous_features,
+  binary     = binary_features,
+  stringsAsFactors = FALSE
+) %>%
+  rowwise() %>%
+  mutate(
+    r_pb  = cor(player_perspective[[continuous]],
+                player_perspective[[binary]],
+                use = "pairwise.complete.obs"),
+    abs_r = abs(r_pb)
+  ) %>%
+  ungroup()
+
+pb_wide <- pb_results %>%
+  select(-abs_r) %>%
+  pivot_wider(id_cols = continuous, names_from = binary, values_from = r_pb) %>%
+  arrange(desc(pmax(abs(surface_hard), abs(surface_clay), abs(surface_grass))))
+
+knitr::kable(pb_wide, digits = 3,
+             caption = "Point-biserial correlations (continuous × binary)")
+```
+
+### 15.2.3 Binary × Binary — Cramér's V
+
+Pearson correlation between two binary variables gives the phi
+coefficient, which can be negative and depends on marginal
+proportions. Cramér's V (based on the chi-squared statistic)
+is bounded [0, 1] and better suited for assessing the strength
+of association between categorical variables.
+
+```{r corr-cramers-v}
+cv_mat <- matrix(NA,
+                 nrow = length(binary_features),
+                 ncol = length(binary_features),
+                 dimnames = list(binary_features, binary_features))
+
+for (i in seq_along(binary_features)) {
+  for (j in seq_along(binary_features)) {
+    if (i == j) {
+      cv_mat[i, j] <- 1
+    } else {
+      tbl <- table(player_perspective[[binary_features[i]]],
+                   player_perspective[[binary_features[j]]])
+      cv_mat[i, j] <- cramerV(tbl)
+    }
+  }
+}
+
+knitr::kable(round(cv_mat, 3),
+             caption = "Cramér's V — binary × binary features")
+```
+
+### 15.2.4 Ordinal × other features — Spearman correlation
+
+Ordinal features (`tourney_level_ord`, `round_ord`) have a meaningful
+ordering but the distances between levels are not necessarily equal.
+Spearman rank correlation captures monotonic relationships without
+assuming equal-interval spacing.
+
+```{r corr-spearman-ordinal}
+other_features <- c(continuous_features, binary_features)
+
+ord_results <- expand.grid(
+  ordinal = ordinal_features,
+  other   = other_features,
+  stringsAsFactors = FALSE
+) %>%
+  rowwise() %>%
+  mutate(
+    rho     = cor(player_perspective[[ordinal]],
+                  player_perspective[[other]],
+                  use = "pairwise.complete.obs",
+                  method = "spearman"),
+    abs_rho = abs(rho)
+  ) %>%
+  ungroup()
+
+ord_wide <- ord_results %>%
+  select(-abs_rho) %>%
+  pivot_wider(id_cols = other, names_from = ordinal, values_from = rho) %>%
+  mutate(max_abs = pmax(abs(tourney_level_ord), abs(round_ord))) %>%
+  arrange(desc(max_abs)) %>%
+  select(-max_abs)
+
+knitr::kable(ord_wide, digits = 3,
+             caption = "Spearman correlations (ordinal × other features)")
+```
+
+## 15.3 Multicollinearity filter (|association| > 0.7)
+
+High multicollinearity inflates variance of logistic regression
+coefficients and makes individual feature effects uninterpretable.
+We build a unified association matrix using the appropriate measure
+for each feature-type pair and identify all pairs whose association
+exceeds 0.7. When choosing which feature to drop from a correlated
+pair, we prefer to keep difference (diff) features over raw
+player/opponent features — the diff captures relative strength
+between opponents, which is more directly predictive than either
+absolute value alone.
+
+```{r collinearity-filter}
+all_model_features <- c(continuous_features, binary_features, ordinal_features)
+n_feat <- length(all_model_features)
+assoc_mat <- matrix(0, nrow = n_feat, ncol = n_feat,
+                    dimnames = list(all_model_features, all_model_features))
+diag(assoc_mat) <- 1
+
+for (i in seq_len(n_feat)) {
+  for (j in seq_len(i - 1)) {
+    fi <- all_model_features[i]
+    fj <- all_model_features[j]
+
+    fi_type <- if (fi %in% binary_features) "bin"
+               else if (fi %in% ordinal_features) "ord"
+               else "cont"
+    fj_type <- if (fj %in% binary_features) "bin"
+               else if (fj %in% ordinal_features) "ord"
+               else "cont"
+
+    pair <- sort(c(fi_type, fj_type))
+
+    if (all(pair == c("bin", "bin"))) {
+      tbl <- table(player_perspective[[fi]], player_perspective[[fj]])
+      val <- cramerV(tbl)
+    } else if (any(pair == "ord")) {
+      val <- abs(cor(player_perspective[[fi]],
+                     player_perspective[[fj]],
+                     use = "pairwise.complete.obs",
+                     method = "spearman"))
+    } else {
+      val <- abs(cor(player_perspective[[fi]],
+                     player_perspective[[fj]],
+                     use = "pairwise.complete.obs"))
+    }
+
+    assoc_mat[i, j] <- val
+    assoc_mat[j, i] <- val
+  }
+}
+
+is_diff <- function(name) grepl("^diff_|_diff$|^rank_ratio$", name)
+protected <- binary_features
+
+high_pairs <- data.frame(
+  feature_a = character(), feature_b = character(),
+  association = numeric(), stringsAsFactors = FALSE
+)
+for (i in seq_len(n_feat)) {
+  for (j in seq_len(i - 1)) {
+    if (assoc_mat[i, j] > 0.7) {
+      high_pairs <- rbind(high_pairs, data.frame(
+        feature_a   = all_model_features[i],
+        feature_b   = all_model_features[j],
+        association = assoc_mat[i, j],
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+}
+
+high_pairs <- high_pairs %>% arrange(desc(association))
+
+cat("=== Pairs with |association| > 0.7 ===\n\n")
+cat(sprintf("%-35s %-35s %s\n", "Feature A", "Feature B", "Assoc"))
+cat(strrep("-", 80), "\n")
+for (r in seq_len(nrow(high_pairs))) {
+  cat(sprintf("%-35s %-35s %.3f\n",
+              high_pairs$feature_a[r],
+              high_pairs$feature_b[r],
+              high_pairs$association[r]))
+}
+
+to_remove <- character()
+
+for (r in seq_len(nrow(high_pairs))) {
+  fa <- high_pairs$feature_a[r]
+  fb <- high_pairs$feature_b[r]
+  if (fa %in% to_remove || fb %in% to_remove) next
+  if (fa %in% protected && fb %in% protected) next
+
+  a_safe <- fa %in% protected || is_diff(fa)
+  b_safe <- fb %in% protected || is_diff(fb)
+
+  if (a_safe && !b_safe) {
+    to_remove <- c(to_remove, fb)
+  } else if (!a_safe && b_safe) {
+    to_remove <- c(to_remove, fa)
+  } else if (!a_safe && !b_safe) {
+    mean_a <- mean(assoc_mat[fa, ])
+    mean_b <- mean(assoc_mat[fb, ])
+    if (mean_a >= mean_b) {
+      to_remove <- c(to_remove, fa)
+    } else {
+      to_remove <- c(to_remove, fb)
+    }
+  } else {
+    mean_a <- mean(assoc_mat[fa, ])
+    mean_b <- mean(assoc_mat[fb, ])
+    if (mean_a >= mean_b) {
+      to_remove <- c(to_remove, fa)
+    } else {
+      to_remove <- c(to_remove, fb)
+    }
+  }
+}
+
+cat("\n\n=== Removed features (prefer diff over raw) ===\n")
+for (feat in to_remove) {
+  paired_with <- high_pairs %>%
+    filter(feature_a == feat | feature_b == feat) %>%
+    mutate(partner = ifelse(feature_a == feat, feature_b, feature_a)) %>%
+    pull(partner)
+  cat(sprintf("  DROP %-35s (correlated with: %s)\n",
+              feat, paste(paired_with, collapse = ", ")))
+}
+
+selected_features <- setdiff(all_model_features, to_remove)
+
+cat("\n=== Selected features for modelling (",
+    length(selected_features), "/", n_feat, ") ===\n")
+cat(paste(" -", sort(selected_features), collapse = "\n"), "\n")
+```
+
+### Correlation matrix of selected features
+
+```{r corr-selected, fig.width=12, fig.height=10}
+selected_data <- player_perspective %>% select(all_of(selected_features))
+cor_selected <- cor(selected_data, use = "pairwise.complete.obs")
+
+corrplot(cor_selected,
          method  = "color",
          type    = "upper",
          tl.cex  = 0.55,
          tl.col  = "black",
          addCoef.col = "black",
-         number.cex  = 0.35,
+         number.cex  = 0.3,
          number.digits = 2,
          diag    = FALSE,
-         title   = "Feature correlation matrix (player-perspective features)",
+         title   = "Correlation matrix — selected features after multicollinearity filter",
          mar     = c(0, 0, 2, 0))
-# rank_diff and rank_points_diff correlate strongly (~0.7+) — LR cannot separate
-# their individual effects without regularisation.
-# player_hold_pct / opponent_hold_pct mirror diff_hold_pct — Lasso will pick one.
-# Absolute features (player_rank, opponent_rank) are redundant given their diffs.
-# Tree models handle this natively via greedy split selection.
 ```
 
-## 15.3 Feature separation between classes
+## 15.4 Feature separation between classes
 
 Density plots of key difference features split by outcome. Good
 separation means the feature carries predictive signal. Symmetric,
@@ -1128,7 +1397,7 @@ player_perspective %>%
 # so H2H will only help for repeated top-player encounters.
 ```
 
-## 15.4 Linearity check: rank_diff vs win probability
+## 15.5 Linearity check: rank_diff vs win probability
 
 If the relationship is approximately sigmoid (S-curve), logistic
 regression is well-specified. If there are plateaus or non-monotonicities,
@@ -1165,7 +1434,7 @@ player_perspective %>%
 # tree models can exploit but LR cannot.
 ```
 
-## 15.5 Surface × rank_diff interaction
+## 15.6 Surface × rank_diff interaction
 
 If rank difference predicts differently across surfaces, an interaction
 effect exists. LR would need explicit interaction terms to capture this,
@@ -1210,7 +1479,7 @@ player_perspective %>%
 # but is automatically captured by tree splits in RF/XGBoost.
 ```
 
-## 15.6 Temporal stability of features
+## 15.7 Temporal stability of features
 
 If the distribution of key features shifts across years, a temporal
 train/val/test split is essential — random splitting would leak
