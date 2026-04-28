@@ -39,7 +39,10 @@ library(pROC)         # ROC curves
 library(vip)          # variable importance plots
 library(corrplot)
 library(jsonlite)
-library(factoextra) # for nice PCA plots
+library(factoextra) # for nice PCA 
+library(rpart)
+library(rpart.plot)
+library(ggplot2)
 
 set.seed(12)
 
@@ -1213,6 +1216,472 @@ write_csv(importance_comparison, "models/importance_comparison.csv")
 
 cat("All models and metrics saved\n")
 ```
+
+# SCENARIO 4
+
+# LR
+
+``` {r lr-heatmap}
+# Helper function to avoid repeating heatmap code
+plot_lr_heatmap <- function(data_train, data_val, f1, f2, 
+                             all_features, model_title) {
+  
+  # Train LR on these 2 features only
+  d_train <- prepare_data(data_train, c(f1, f2))
+  d_val   <- prepare_data(data_val,   c(f1, f2))
+  
+  set.seed(12)
+  cv_fit <- cv.glmnet(d_train$X, d_train$y,
+                      family = "binomial", alpha = 0, nfolds = 5)
+  fit    <- glmnet(d_train$X, d_train$y,
+                   family = "binomial", alpha = 0,
+                   lambda = cv_fit$lambda.min)
+  
+  # Prediction grid using 1-99 percentile to avoid extreme outliers
+  grid <- expand.grid(
+    x = seq(quantile(data_val[[f1]], 0.01, na.rm = TRUE),
+            quantile(data_val[[f1]], 0.99, na.rm = TRUE),
+            length.out = 120),
+    y = seq(quantile(data_val[[f2]], 0.01, na.rm = TRUE),
+            quantile(data_val[[f2]], 0.99, na.rm = TRUE),
+            length.out = 120)
+  ) %>% setNames(c(f1, f2))
+  
+  grid$pred_prob <- predict(fit, as.matrix(grid),
+                             type = "response")[, 1]
+  
+  # Metrics on validation
+  pred_prob  <- predict(fit, d_val$X, type = "response")[, 1]
+  pred_class <- factor(if_else(pred_prob > 0.5, "win", "loss"),
+                       levels = c("loss", "win"))
+  acc <- mean(pred_class == data_val$did_win)
+  
+  # Plot
+  p <- ggplot() +
+    geom_tile(data = grid,
+              aes(x = .data[[f1]], y = .data[[f2]], fill = pred_prob),
+              alpha = 0.85) +
+    geom_point(data  = data_val %>% sample_n(600),
+               aes(x = .data[[f1]], y = .data[[f2]],
+                   color = did_win, shape = did_win),
+               size = 1.2, alpha = 0.6) +
+    geom_contour(data   = grid,
+                 aes(x  = .data[[f1]], y = .data[[f2]], z = pred_prob),
+                 breaks = 0.5, color = "black", linewidth = 1.2) +
+    scale_fill_gradient2(low = "tomato", mid = "white", high = "steelblue",
+                         midpoint = 0.5, name = "P(win)") +
+    scale_color_manual(values = c("win" = "navy", "loss" = "red3")) +
+    scale_shape_manual(values = c("win" = 17, "loss" = 16)) +
+    theme_minimal() +
+    labs(title    = model_title,
+         subtitle = paste0("Black line = 0.5 boundary | Val accuracy = ",
+                           round(acc * 100, 1), "%"),
+         x = f1, y = f2,
+         color = "Outcome", shape = "Outcome")
+  
+  list(plot = p, accuracy = acc, model = fit)
+}
+
+# ── Heatmap 1: serve-style features (original) ───────────────────────────────
+h1 <- plot_lr_heatmap(
+  train_data, val_data,
+  f1 = "diff_hold_pct",
+  f2 = "diff_surface_win_rate",
+  all_features  = lasso_selected_features,
+  model_title   = "LR Heatmap 1 — Serve hold % × Surface win rate"
+)
+h1$plot
+
+# ── Heatmap 2: absolute ranks ─────────────────────────────────────────────────
+# Shows how the model separates players by raw ranking position
+# Interesting because it's non-linear — rank 1 vs 10 is very different
+# from rank 100 vs 110 even though diff is the same
+h2 <- plot_lr_heatmap(
+  train_data, val_data,
+  f1 = "player_rank",
+  f2 = "opponent_rank",
+  all_features  = lasso_selected_features,
+  model_title   = "LR Heatmap 2 — Player rank × Opponent rank"
+)
+h2$plot
+
+# ── Heatmap 3: rank diff × recent form ───────────────────────────────────────
+# Captures the interaction between quality (rank) and current momentum (form)
+# Most interesting academically — shows that form matters more when
+# rank difference is small (close matches)
+h3 <- plot_lr_heatmap(
+  train_data, val_data,
+  f1 = "rank_diff",
+  f2 = "diff_form_last5",
+  all_features  = lasso_selected_features,
+  model_title   = "LR Heatmap 3 — Rank difference × Recent form difference"
+)
+h3$plot
+
+# ── Accuracy comparison across heatmap models ─────────────────────────────────
+tibble(
+  model    = c("Heatmap 1: hold% × surface_wr",
+               "Heatmap 2: player_rank × opponent_rank",
+               "Heatmap 3: rank_diff × form_last5"),
+  accuracy = c(h1$accuracy, h2$accuracy, h3$accuracy)
+) %>%
+  knitr::kable(digits = 4,
+               caption = "2-feature LR heatmap models — validation accuracy")
+
+#----------------------------------------------------------------
+
+# Create prediction grid
+grid <- expand.grid(
+  diff_hold_pct        = seq(min(val_data$diff_hold_pct, na.rm=TRUE),
+                              max(val_data$diff_hold_pct, na.rm=TRUE),
+                              length.out = 100),
+  diff_surface_win_rate = seq(min(val_data$diff_surface_win_rate, na.rm=TRUE),
+                               max(val_data$diff_surface_win_rate, na.rm=TRUE),
+                               length.out = 100)
+)
+
+# Fill remaining features with their median
+for (f in setdiff(lasso_selected_features,
+                  c("diff_hold_pct", "diff_surface_win_rate"))) {
+  grid[[f]] <- median(val_data[[f]], na.rm = TRUE)
+}
+
+# Predict on grid
+grid_mat <- grid %>%
+  select(all_of(lasso_selected_features)) %>%
+  as.matrix()
+
+grid$pred_prob <- predict(lr_lasso, grid_mat, type = "response")[, 1]
+
+# Heatmap
+ggplot() +
+  geom_tile(data = grid,
+            aes(x = diff_hold_pct,
+                y = diff_surface_win_rate,
+                fill = pred_prob)) +
+  geom_point(data = val_data %>% sample_n(500),
+             aes(x = diff_hold_pct,
+                 y = diff_surface_win_rate,
+                 color = did_win),
+             size = 0.8, alpha = 0.7) +
+  scale_fill_gradient2(low = "tomato", mid = "white", high = "steelblue",
+                       midpoint = 0.5, name = "P(win)") +
+  scale_color_manual(values = c("win" = "blue", "loss" = "red")) +
+  theme_minimal() +
+  labs(title = "LR Decision Boundary — diff_hold_pct × diff_surface_win_rate",
+       subtitle = "Heatmap = predicted probability | Points = actual outcomes",
+       x = "Serve hold % difference (player - opponent)",
+       y = "Surface win rate difference")
+```
+
+
+# scenario 4 take 2 - actully working and make sense
+
+``` {r lr-heatmap2, cache=TRUE}
+# ── Heatmap: LR trained on top 2 lasso features only ─────────────────────────
+top2_features <- lasso_coefs %>%
+  slice_head(n = 2) %>%
+  pull(feature)
+# likely: diff_hold_pct and diff_surface_win_rate
+
+d_train_2f <- prepare_data(train_data, top2_features)
+d_val_2f   <- prepare_data(val_data,   top2_features)
+
+cv_lr_2f <- cv.glmnet(
+  d_train_2f$X, d_train_2f$y,
+  family = "binomial", alpha = 0, nfolds = 5
+)
+lr_2f <- glmnet(
+  d_train_2f$X, d_train_2f$y,
+  family = "binomial", alpha = 0,
+  lambda = cv_lr_2f$lambda.min
+)
+
+# Prediction grid
+f1 <- top2_features[1]
+f2 <- top2_features[2]
+
+grid <- expand.grid(
+  x = seq(min(val_data[[f1]], na.rm = TRUE),
+          max(val_data[[f1]], na.rm = TRUE), length.out = 150),
+  y = seq(min(val_data[[f2]], na.rm = TRUE),
+          max(val_data[[f2]], na.rm = TRUE), length.out = 150)
+) %>% rename(!!f1 := x, !!f2 := y)
+
+grid$pred_prob <- predict(lr_2f,
+                           as.matrix(grid),
+                           type = "response")[, 1]
+
+ggplot() +
+  geom_tile(data = grid,
+            aes(x = .data[[f1]], y = .data[[f2]], fill = pred_prob),
+            alpha = 0.8) +
+  geom_point(data = val_data %>% sample_n(800),
+             aes(x = .data[[f1]], y = .data[[f2]],
+                 color = did_win, shape = did_win),
+             size = 1, alpha = 0.6) +
+  scale_fill_gradient2(low   = "tomato", mid = "white",
+                       high  = "steelblue", midpoint = 0.5,
+                       name  = "P(win)") +
+  scale_color_manual(values = c("win" = "navy", "loss" = "red3")) +
+  geom_contour(data = grid,
+               aes(x = .data[[f1]], y = .data[[f2]], z = pred_prob),
+               breaks = 0.5, color = "black", linewidth = 1) +
+  theme_minimal() +
+  labs(title = "Logistic Regression — Decision boundary heatmap",
+       subtitle = "Black line = 0.5 threshold boundary | Points = validation outcomes",
+       x = f1, y = f2, color = "Outcome", shape = "Outcome")
+
+# ── Tree diagram: shallow tree trained on training data ───────────────────────
+# Depth 3 = 7 internal nodes, 8 leaves = ~15 parameters
+# Depth 4 = 15 internal nodes, 16 leaves = ~31 parameters
+
+dt_d3 <- rpart(
+  did_win ~ .,
+  data    = train_data %>%
+    select(all_of(lasso_selected_features), did_win),
+  method  = "class",
+  control = rpart.control(
+    maxdepth = 3,
+    minsplit = 50,
+    cp       = 0.001
+  )
+)
+
+dt_d4 <- rpart(
+  did_win ~ .,
+  data    = train_data %>%
+    select(all_of(lasso_selected_features), did_win),
+  method  = "class",
+  control = rpart.control(
+    maxdepth = 4,
+    minsplit = 50,
+    cp       = 0.001
+  )
+)
+
+rpart.plot(dt_d3, digits=3, type = 4, extra = 104, fallen.leaves = TRUE,
+           main = "Decision Tree depth=3 (trained on training data)")
+
+rpart.plot(dt_d4, digits=3, type = 4, extra = 104, fallen.leaves = TRUE,
+           main = "Decision Tree depth=4 (trained on training data)")
+
+leaf_scores <- function(model){
+
+df <- model$frame %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("node") %>%
+  dplyr::filter(var=="<leaf>")
+
+p_win <- df$yval2[,5]
+
+df$score <- round(log(p_win/(1-p_win)),3)
+df$p_win <- round(p_win,3)
+
+df[,c("node","p_win","score")]
+}
+
+leaf_scores(dt_d3)
+leaf_scores(dt_d4)
+
+plot_tree_with_score <- function(model, title_text = "Decision Tree") {
+  
+  # probabilities for leaf nodes
+  leaf_rows <- model$frame$var == "<leaf>"
+  p_win <- model$frame$yval2[leaf_rows, 5]
+  
+  # avoid Inf if p=0 or 1
+  p_win <- pmin(pmax(p_win, 0.001), 0.999)
+  
+  # log-odds score
+  score <- round(log(p_win / (1 - p_win)), 2)
+  
+  # custom labels for leaves
+  leaf_labels <- paste0(
+    "P(win)=", round(p_win, 2),
+    "\nscore=", ifelse(score >= 0, "+", ""), score
+  )
+  
+  # full labels vector
+  labels <- rep("", nrow(model$frame))
+  
+  # internal node labels stay automatic
+  labels[!leaf_rows] <- rownames(model$frame)[!leaf_rows]
+  
+  # leaf labels replaced
+  labels[leaf_rows] <- leaf_labels
+  
+  rpart.plot(
+    model,
+    type = 4,
+    extra = 0,
+    under = TRUE,
+    fallen.leaves = TRUE,
+    digits = 3,
+    box.palette = "GnBu",
+    branch.lty = 1,
+    shadow.col = "gray",
+    nn = FALSE,
+    main = title_text,
+    node.fun = function(x, labs, digits, varlen) labels
+  )
+}
+
+# ------------------------------------------------------------
+# USE:
+# ------------------------------------------------------------
+
+plot_tree_with_score(dt_d3, "Decision Tree depth=3 with Leaf Scores")
+plot_tree_with_score(dt_d4, "Decision Tree depth=4 with Leaf Scores")
+
+
+# ── Compare all models on validation set ─────────────────────────────────────
+pred_prob_lr2f <- predict(lr_2f, d_val_2f$X, type = "response")[, 1]
+pred_class_lr2f <- factor(if_else(pred_prob_lr2f > 0.5, "win", "loss"),
+                           levels = c("loss", "win"))
+
+pred_class_d3 <- predict(dt_d3,
+  val_data %>% select(all_of(lasso_selected_features)),
+  type = "class")
+pred_prob_d3  <- predict(dt_d3,
+  val_data %>% select(all_of(lasso_selected_features)),
+  type = "prob")[, "win"]
+
+pred_class_d4 <- predict(dt_d4,
+  val_data %>% select(all_of(lasso_selected_features)),
+  type = "class")
+pred_prob_d4  <- predict(dt_d4,
+  val_data %>% select(all_of(lasso_selected_features)),
+  type = "prob")[, "win"]
+
+scenario4_metrics <- bind_rows(
+  eval_metrics(pred_class_lr2f,  pred_prob_lr2f,
+               val_data$did_win, "LR — top 2 features (heatmap model)"),
+  eval_metrics(pred_class_d3,    pred_prob_d3,
+               val_data$did_win, "Decision Tree depth=3"),
+  eval_metrics(pred_class_d4,    pred_prob_d4,
+               val_data$did_win, "Decision Tree depth=4"),
+  # Compare against full models from Scenario 1
+  eval_metrics(pred_class_lr_lasso,  pred_prob_lr_lasso,
+               val_data$did_win, "LR — full lasso (reference)"),
+  eval_metrics(pred_class_xgb_lasso, pred_prob_xgb_lasso,
+               val_data$did_win, "XGB — full lasso (reference)")
+)
+
+scenario4_metrics %>%
+  knitr::kable(digits = 4,
+               caption = "Scenario 4 — Visual models vs full models")
+
+```
+
+# trees distribution to sum
+``` {r tree-distribution}
+# Show what each tree contributes numerically
+# xgb.model.dt.tree() extracts all trees as a data frame
+all_trees <- xgb.model.dt.tree(model = xgb_B)
+
+# Each tree's leaf values — these are the numbers being summed
+tree_contributions <- all_trees %>%
+  filter(Feature == "Leaf") %>%           # only leaf nodes
+  group_by(Tree) %>%
+  summarise(
+    n_leaves    = n(),
+    mean_abs_contribution = mean(abs(Quality)),  # Quality = leaf value
+    max_contribution      = max(abs(Quality))
+  ) %>%
+  mutate(cumulative_effect = cumsum(mean_abs_contribution))
+
+# Plot how much each tree adds to the ensemble
+tree_contributions %>%
+  filter(Tree <= 50) %>%               # first 50 trees
+  ggplot(aes(x = Tree, y = mean_abs_contribution)) +
+  geom_col(fill = "darkorange", alpha = 0.7) +
+  geom_line(aes(y = cumulative_effect / max(cumulative_effect) *
+                  max(mean_abs_contribution)),
+            color = "red", linewidth = 1) +
+  theme_minimal() +
+  labs(title = "XGBoost — Individual tree contributions (first 50 trees)",
+       subtitle = "Bars = mean absolute leaf value per tree | Red = cumulative",
+       x = "Tree number", y = "Mean absolute contribution")
+```
+
+
+# LR with manual feature selection
+``` {r clear fetuatures}
+# ── Final features (manual domain-driven selection) ──────────────────────────
+final_features <- c(
+  "age_diff", "diff_1stserve_pct", "diff_avg_aces",
+  "diff_form_last5", "diff_h2h_win_rate", "diff_hold_pct",
+  "diff_matches_last_30d", "diff_surface_win_rate", "diff_tiebreak_win_rate",
+  "ht_diff", "rank_diff", "rank_points_diff", "rank_ratio",
+  "round_ord", "surface_clay", "surface_grass",
+  "surface_hard", "tourney_level_ord"
+)
+
+# ── 1. Logistic Regression on final_features ─────────────────────────────────
+# Same parameters as all other LR models for fair comparison
+d_train_final <- prepare_data(train_data, final_features)
+d_val_final   <- prepare_data(val_data,   final_features)
+
+set.seed(12)
+cv_lr_final <- cv.glmnet(
+  d_train_final$X, d_train_final$y,
+  family       = "binomial",
+  alpha        = 0,            # ridge — same as all other LR models
+  nfolds       = 5,
+  type.measure = "class"
+)
+
+lr_final <- glmnet(
+  d_train_final$X, d_train_final$y,
+  family = "binomial",
+  alpha  = 0,
+  lambda = cv_lr_final$lambda.min
+)
+
+pred_prob_lr_final  <- predict(lr_final, d_val_final$X,
+                                type = "response")[, 1]
+pred_class_lr_final <- factor(if_else(pred_prob_lr_final > 0.5, "win", "loss"),
+                               levels = c("loss", "win"))
+
+metrics_lr_final <- eval_metrics(pred_class_lr_final, pred_prob_lr_final,
+                                  val_data$did_win, "LR — final features")
+
+# Coefficient plot
+coef(lr_final) %>%
+  as.matrix() %>% as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  rename(coefficient = s0) %>%
+  filter(feature != "(Intercept)") %>%
+  mutate(feature    = fct_reorder(feature, abs(coefficient)),
+         direction  = if_else(coefficient > 0, "Positive", "Negative")) %>%
+  ggplot(aes(x = feature, y = coefficient, fill = direction)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("Positive" = "steelblue",
+                                "Negative" = "tomato")) +
+  theme_minimal() +
+  labs(title = "LR Coefficients — final features",
+       x = "", y = "Coefficient (ridge)", fill = "Direction")
+```
+
+
+``` {r compare LR results}
+lr_metrics <- bind_rows(
+  eval_metrics(pred_class_lr_final, pred_prob_lr_final,
+               val_data$did_win, "LR — final features (18)"),
+  eval_metrics(pred_class_lr_lasso,  pred_prob_lr_lasso,
+               val_data$did_win, "LR — lasso"),
+  # lr b
+  eval_metrics(pred_class_lr_B, pred_prob_lr_B,
+               val_data$did_win, "LR — scenario B")
+  
+)
+
+lr_metrics %>%
+  knitr::kable(digits = 4,
+               caption = "Scenario 4 — Visual models vs full Scenario 1 models")
+```
+
 ------------------------------------------------------------------------
 
 # 9. Final Evaluation on Test Set
