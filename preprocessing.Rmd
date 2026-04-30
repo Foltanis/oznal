@@ -946,6 +946,24 @@ player_perspective <- bind_rows(
       diff_matches_last_30d,
       player_h2h_win_rate  = w_h2h_win_rate,
       diff_h2h_win_rate,
+      player_north_america      = winner_north_america,
+      player_south_america      = winner_south_america,
+      player_central_america    = winner_central_america,
+      player_europe             = winner_europe,
+      player_russia_centralasia = winner_russia_centralasia,
+      player_oceania            = winner_oceania,
+      player_asia               = winner_asia,
+      player_africa             = winner_africa,
+      player_middleeast         = winner_middleeast,
+      opponent_north_america      = loser_north_america,
+      opponent_south_america      = loser_south_america,
+      opponent_central_america    = loser_central_america,
+      opponent_europe             = loser_europe,
+      opponent_russia_centralasia = loser_russia_centralasia,
+      opponent_oceania            = loser_oceania,
+      opponent_asia               = loser_asia,
+      opponent_africa             = loser_africa,
+      opponent_middleeast         = loser_middleeast,
       did_win = 1L
     ),
 
@@ -991,6 +1009,24 @@ player_perspective <- bind_rows(
       diff_matches_last_30d = -diff_matches_last_30d,
       player_h2h_win_rate  = l_h2h_win_rate,
       diff_h2h_win_rate    = -diff_h2h_win_rate,
+      player_north_america      = loser_north_america,
+      player_south_america      = loser_south_america,
+      player_central_america    = loser_central_america,
+      player_europe             = loser_europe,
+      player_russia_centralasia = loser_russia_centralasia,
+      player_oceania            = loser_oceania,
+      player_asia               = loser_asia,
+      player_africa             = loser_africa,
+      player_middleeast         = loser_middleeast,
+      opponent_north_america      = winner_north_america,
+      opponent_south_america      = winner_south_america,
+      opponent_central_america    = winner_central_america,
+      opponent_europe             = winner_europe,
+      opponent_russia_centralasia = winner_russia_centralasia,
+      opponent_oceania            = winner_oceania,
+      opponent_asia               = winner_asia,
+      opponent_africa             = winner_africa,
+      opponent_middleeast         = winner_middleeast,
       did_win = 0L
     )
 ) %>%
@@ -1082,7 +1118,15 @@ produce misleading coefficients. We split the analysis accordingly:
 - **Ordinal × other** — Spearman rank correlation (respects ordering without assuming linearity)
 
 ```{r feature-type-classification}
-binary_features <- c("surface_hard", "surface_clay", "surface_grass")
+binary_features <- c("surface_hard", "surface_clay", "surface_grass",
+                      "player_north_america", "player_south_america",
+                      "player_central_america", "player_europe",
+                      "player_russia_centralasia", "player_oceania",
+                      "player_asia", "player_africa", "player_middleeast",
+                      "opponent_north_america", "opponent_south_america",
+                      "opponent_central_america", "opponent_europe",
+                      "opponent_russia_centralasia", "opponent_oceania",
+                      "opponent_asia", "opponent_africa", "opponent_middleeast")
 ordinal_features <- c("tourney_level_ord", "round_ord")
 
 model_feature_names <- player_perspective %>%
@@ -1117,7 +1161,23 @@ corrplot(cor_cont,
          diag    = FALSE,
          title   = "Pearson correlation — continuous features",
          mar     = c(0, 0, 2, 0))
+
+cor_pairs <- cor_cont %>%
+  as.data.frame() %>%
+  rownames_to_column("feature_a") %>%
+  pivot_longer(-feature_a, names_to = "feature_b", values_to = "correlation") %>%
+  filter(feature_a < feature_b) %>%
+  mutate(abs_corr = abs(correlation)) %>%
+  arrange(desc(abs_corr))
+
+knitr::kable(cor_pairs %>% select(-abs_corr), digits = 3,
+             caption = "Pearson correlations — all continuous pairs (sorted by |r|)")
 ```
+We can see that many features correlate with their original counterparts. For 
+example, diff_h2h_win_rate correlates heavily with player_h2h_win_rate. These 
+correlations are common across newly defined and original values. There is also 
+a high correlation between similar columns such as diff_form_last10 and 
+diff_form_last5.
 
 ### 15.2.2 Continuous × Binary — point-biserial correlation
 
@@ -1144,11 +1204,25 @@ pb_results <- expand.grid(
 pb_wide <- pb_results %>%
   select(-abs_r) %>%
   pivot_wider(id_cols = continuous, names_from = binary, values_from = r_pb) %>%
-  arrange(desc(pmax(abs(surface_hard), abs(surface_clay), abs(surface_grass))))
+  mutate(max_abs = do.call(pmax, across(all_of(binary_features), abs))) %>%
+  arrange(desc(max_abs)) %>%
+  select(-max_abs)
 
 knitr::kable(pb_wide, digits = 3,
              caption = "Point-biserial correlations (continuous × binary)")
+
+pb_ranked <- pb_results %>%
+  arrange(desc(abs_r)) %>%
+  select(continuous, binary, r_pb, abs_r)
+
+knitr::kable(pb_ranked %>% select(-abs_r), digits = 3,
+             caption = "Point-biserial correlations — all pairs (sorted by |r|)")
 ```
+We do not observe any significant correlation. The most notable one is that the 
+number of aces and height correlate most strongly with players of North American
+origin, which is a well-known phenomenon in the tennis community — the 
+North American school of tennis is built around a strong serve, which naturally 
+benefits tall players with powerful serving games.
 
 ### 15.2.3 Binary × Binary — Cramér's V
 
@@ -1178,6 +1252,16 @@ for (i in seq_along(binary_features)) {
 
 knitr::kable(round(cv_mat, 3),
              caption = "Cramér's V — binary × binary features")
+
+cv_pairs <- cv_mat %>%
+  as.data.frame() %>%
+  rownames_to_column("feature_a") %>%
+  pivot_longer(-feature_a, names_to = "feature_b", values_to = "cramers_v") %>%
+  filter(feature_a < feature_b) %>%
+  arrange(desc(cramers_v))
+
+knitr::kable(cv_pairs, digits = 3,
+             caption = "Cramér's V — all binary pairs (sorted by V)")
 ```
 
 ### 15.2.4 Ordinal × other features — Spearman correlation
@@ -1216,158 +1300,54 @@ knitr::kable(ord_wide, digits = 3,
              caption = "Spearman correlations (ordinal × other features)")
 ```
 
-## 15.3 Multicollinearity filter (|association| > 0.7)
+## 15.3b Final feature set definition
 
-High multicollinearity inflates variance of logistic regression
-coefficients and makes individual feature effects uninterpretable.
-We build a unified association matrix using the appropriate measure
-for each feature-type pair and identify all pairs whose association
-exceeds 0.7. When choosing which feature to drop from a correlated
-pair, we prefer to keep difference (diff) features over raw
-player/opponent features — the diff captures relative strength
-between opponents, which is more directly predictive than either
-absolute value alone.
-
-```{r collinearity-filter}
-all_model_features <- c(continuous_features, binary_features, ordinal_features)
-n_feat <- length(all_model_features)
-assoc_mat <- matrix(0, nrow = n_feat, ncol = n_feat,
-                    dimnames = list(all_model_features, all_model_features))
-diag(assoc_mat) <- 1
-
-for (i in seq_len(n_feat)) {
-  for (j in seq_len(i - 1)) {
-    fi <- all_model_features[i]
-    fj <- all_model_features[j]
-
-    fi_type <- if (fi %in% binary_features) "bin"
-               else if (fi %in% ordinal_features) "ord"
-               else "cont"
-    fj_type <- if (fj %in% binary_features) "bin"
-               else if (fj %in% ordinal_features) "ord"
-               else "cont"
-
-    pair <- sort(c(fi_type, fj_type))
-
-    if (all(pair == c("bin", "bin"))) {
-      tbl <- table(player_perspective[[fi]], player_perspective[[fj]])
-      val <- cramerV(tbl)
-    } else if (any(pair == "ord")) {
-      val <- abs(cor(player_perspective[[fi]],
-                     player_perspective[[fj]],
-                     use = "pairwise.complete.obs",
-                     method = "spearman"))
-    } else {
-      val <- abs(cor(player_perspective[[fi]],
-                     player_perspective[[fj]],
-                     use = "pairwise.complete.obs"))
-    }
-
-    assoc_mat[i, j] <- val
-    assoc_mat[j, i] <- val
-  }
-}
-
-is_diff <- function(name) grepl("^diff_|_diff$|^rank_ratio$", name)
-protected <- binary_features
-
-high_pairs <- data.frame(
-  feature_a = character(), feature_b = character(),
-  association = numeric(), stringsAsFactors = FALSE
+```{r final-features}
+final_features <- c(
+  # Diff features (player - opponent contrasts)
+  "age_diff",
+  "diff_1stserve_pct",
+  "diff_avg_aces",
+  "diff_form_last5",
+  "diff_h2h_win_rate",
+  "diff_hold_pct",
+  "diff_matches_last_30d",
+  "diff_surface_win_rate",
+  "diff_tiebreak_win_rate",
+  "ht_diff",
+  "rank_diff",
+  "rank_points_diff",
+  "rank_ratio",
+  # Context variables
+  "round_ord",
+  "surface_clay",
+  "surface_grass",
+  "surface_hard",
+  "tourney_level_ord",
+  # Player region
+  "player_north_america",
+  "player_south_america",
+  "player_central_america",
+  "player_europe",
+  "player_russia_centralasia",
+  "player_oceania",
+  "player_asia",
+  "player_africa",
+  "player_middleeast",
+  # Opponent region
+  "opponent_north_america",
+  "opponent_south_america",
+  "opponent_central_america",
+  "opponent_europe",
+  "opponent_russia_centralasia",
+  "opponent_oceania",
+  "opponent_asia",
+  "opponent_africa",
+  "opponent_middleeast"
 )
-for (i in seq_len(n_feat)) {
-  for (j in seq_len(i - 1)) {
-    if (assoc_mat[i, j] > 0.7) {
-      high_pairs <- rbind(high_pairs, data.frame(
-        feature_a   = all_model_features[i],
-        feature_b   = all_model_features[j],
-        association = assoc_mat[i, j],
-        stringsAsFactors = FALSE
-      ))
-    }
-  }
-}
 
-high_pairs <- high_pairs %>% arrange(desc(association))
-
-cat("=== Pairs with |association| > 0.7 ===\n\n")
-cat(sprintf("%-35s %-35s %s\n", "Feature A", "Feature B", "Assoc"))
-cat(strrep("-", 80), "\n")
-for (r in seq_len(nrow(high_pairs))) {
-  cat(sprintf("%-35s %-35s %.3f\n",
-              high_pairs$feature_a[r],
-              high_pairs$feature_b[r],
-              high_pairs$association[r]))
-}
-
-to_remove <- character()
-
-for (r in seq_len(nrow(high_pairs))) {
-  fa <- high_pairs$feature_a[r]
-  fb <- high_pairs$feature_b[r]
-  if (fa %in% to_remove || fb %in% to_remove) next
-  if (fa %in% protected && fb %in% protected) next
-
-  a_safe <- fa %in% protected || is_diff(fa)
-  b_safe <- fb %in% protected || is_diff(fb)
-
-  if (a_safe && !b_safe) {
-    to_remove <- c(to_remove, fb)
-  } else if (!a_safe && b_safe) {
-    to_remove <- c(to_remove, fa)
-  } else if (!a_safe && !b_safe) {
-    mean_a <- mean(assoc_mat[fa, ])
-    mean_b <- mean(assoc_mat[fb, ])
-    if (mean_a >= mean_b) {
-      to_remove <- c(to_remove, fa)
-    } else {
-      to_remove <- c(to_remove, fb)
-    }
-  } else {
-    mean_a <- mean(assoc_mat[fa, ])
-    mean_b <- mean(assoc_mat[fb, ])
-    if (mean_a >= mean_b) {
-      to_remove <- c(to_remove, fa)
-    } else {
-      to_remove <- c(to_remove, fb)
-    }
-  }
-}
-
-cat("\n\n=== Removed features (prefer diff over raw) ===\n")
-for (feat in to_remove) {
-  paired_with <- high_pairs %>%
-    filter(feature_a == feat | feature_b == feat) %>%
-    mutate(partner = ifelse(feature_a == feat, feature_b, feature_a)) %>%
-    pull(partner)
-  cat(sprintf("  DROP %-35s (correlated with: %s)\n",
-              feat, paste(paired_with, collapse = ", ")))
-}
-
-selected_features <- setdiff(all_model_features, to_remove)
-
-cat("\n=== Selected features for modelling (",
-    length(selected_features), "/", n_feat, ") ===\n")
-cat(paste(" -", sort(selected_features), collapse = "\n"), "\n")
-```
-
-### Correlation matrix of selected features
-
-```{r corr-selected, fig.width=12, fig.height=10}
-selected_data <- player_perspective %>% select(all_of(selected_features))
-cor_selected <- cor(selected_data, use = "pairwise.complete.obs")
-
-corrplot(cor_selected,
-         method  = "color",
-         type    = "upper",
-         tl.cex  = 0.55,
-         tl.col  = "black",
-         addCoef.col = "black",
-         number.cex  = 0.3,
-         number.digits = 2,
-         diag    = FALSE,
-         title   = "Correlation matrix — selected features after multicollinearity filter",
-         mar     = c(0, 0, 2, 0))
+cat("Final feature set:", length(final_features), "features\n")
+cat(paste(" -", final_features, collapse = "\n"), "\n")
 ```
 
 ## 15.4 Feature separation between classes
@@ -1598,7 +1578,7 @@ helps identify redundant features.
 
 ```{r vif-check}
 vif_data <- train_data %>%
-  select(all_of(all_features), did_win) %>%
+  select(all_of(final_features), did_win) %>%
   mutate(did_win = as.integer(did_win == "win"))
 
 vif_model <- glm(did_win ~ ., data = vif_data, family = binomial)
@@ -1607,8 +1587,8 @@ aliased_coefs <- names(which(is.na(coef(vif_model))))
 if (length(aliased_coefs) > 0) {
   cat("Aliased features removed (perfect collinearity):",
       paste(aliased_coefs, collapse = ", "), "\n")
-  vif_features <- setdiff(all_features, aliased_coefs)
-  vif_data <- vif_data %>% select(all_of(vif_features), did_win)
+  vif_feats <- setdiff(final_features, aliased_coefs)
+  vif_data <- vif_data %>% select(all_of(vif_feats), did_win)
   vif_model <- glm(did_win ~ ., data = vif_data, family = binomial)
 }
 
@@ -1624,7 +1604,7 @@ vif_values <- vif(vif_model) %>%
   ))
 
 vif_values %>%
-  knitr::kable(digits = 2, caption = "VIF — multicollinearity check (all features)")
+  knitr::kable(digits = 2, caption = "VIF — final features")
 
 vif_values %>%
   mutate(feature = fct_reorder(feature, vif),
@@ -1638,18 +1618,72 @@ vif_values %>%
                                 "Moderate" = "orange",
                                 "High" = "red")) +
   theme_minimal() +
-  labs(title = "VIF — Variance Inflation Factor per feature",
+  labs(title = "VIF — Variance Inflation Factor (final features)",
        subtitle = "Orange line = 5 (moderate) | Red line = 10 (high concern)",
        x = "", y = "VIF", fill = "Concern")
 ```
 
-Features with high VIF (e.g. `player_rank` and `opponent_rank` vs
-`rank_diff`) are expected — both the absolute values and their
-differences encode overlapping information. The ridge penalty in our
-logistic regression handles this by shrinking correlated coefficients,
-and tree-based methods (RF, XGBoost) are inherently immune to
-multicollinearity. Lasso feature selection (Scenario 3) will further
-resolve this by dropping redundant features.
+One-hot encoded groups (surface, region) inflate VIF because their
+columns sum to a near-constant. Dropping one reference category per
+group removes the linear dependency and reveals the true
+multicollinearity picture.
+
+```{r vif-check-no-reference}
+ref_categories <- c("surface_hard", "player_europe", "opponent_europe")
+final_no_ref <- setdiff(final_features, ref_categories)
+
+vif_data2 <- train_data %>%
+  select(all_of(final_no_ref), did_win) %>%
+  mutate(did_win = as.integer(did_win == "win"))
+
+vif_model2 <- glm(did_win ~ ., data = vif_data2, family = binomial)
+
+aliased_coefs2 <- names(which(is.na(coef(vif_model2))))
+if (length(aliased_coefs2) > 0) {
+  cat("Aliased features removed (perfect collinearity):",
+      paste(aliased_coefs2, collapse = ", "), "\n")
+  vif_feats2 <- setdiff(final_no_ref, aliased_coefs2)
+  vif_data2 <- vif_data2 %>% select(all_of(vif_feats2), did_win)
+  vif_model2 <- glm(did_win ~ ., data = vif_data2, family = binomial)
+}
+
+vif_values2 <- vif(vif_model2) %>%
+  as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  rename(vif = ".") %>%
+  arrange(desc(vif)) %>%
+  mutate(concern = case_when(
+    vif > 10 ~ "High",
+    vif > 5  ~ "Moderate",
+    TRUE     ~ "Low"
+  ))
+
+vif_values2 %>%
+  knitr::kable(digits = 2,
+               caption = "VIF — without reference categories (surface_hard, player/opponent_europe)")
+
+vif_values2 %>%
+  mutate(feature = fct_reorder(feature, vif),
+         concern = factor(concern, levels = c("Low","Moderate","High"))) %>%
+  ggplot(aes(x = feature, y = vif, fill = concern)) +
+  geom_col() +
+  geom_hline(yintercept = 5,  linetype = "dashed", color = "orange") +
+  geom_hline(yintercept = 10, linetype = "dashed", color = "red") +
+  coord_flip() +
+  scale_fill_manual(values = c("Low" = "steelblue",
+                                "Moderate" = "orange",
+                                "High" = "red")) +
+  theme_minimal() +
+  labs(title = "VIF — without reference categories",
+       subtitle = "Dropped surface_hard, player_europe, opponent_europe to remove one-hot inflation",
+       x = "", y = "VIF", fill = "Concern")
+```
+
+The ridge penalty in logistic regression handles remaining moderate
+VIF by shrinking correlated coefficients, and tree-based methods
+(RF, XGBoost) are inherently immune to multicollinearity. Lasso
+feature selection (Scenario 3) will further resolve this by
+dropping redundant features.
 
 ## 17.2 Feature Correlation Heatmap (Clustered)
 
@@ -1659,7 +1693,7 @@ similar correlation profiles together.
 
 ```{r heatmap-corr, fig.width=12, fig.height=10}
 cor_mat <- train_data %>%
-  select(all_of(all_features)) %>%
+  select(all_of(final_features)) %>%
   mutate(across(everything(), as.numeric)) %>%
   cor(use = "pairwise.complete.obs")
 
