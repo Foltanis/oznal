@@ -1735,6 +1735,7 @@ saveRDS(list(
   history = history_features,
   main    = main_features,
   all     = all_features,
+  final   = final_no_ref,
   target  = target
 ), "processed/feature_lists.rds")
 
