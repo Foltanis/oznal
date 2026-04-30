@@ -43,6 +43,7 @@ library(factoextra) # for nice PCA
 library(rpart)
 library(rpart.plot)
 library(ggplot2)
+library(pheatmap)
 
 set.seed(12)
 
@@ -540,10 +541,10 @@ importance_comparison %>%
                names_to = "method", values_to = "importance") %>%
   mutate(
     feature = fct_reorder(feature, avg_importance),
-    method  = recode(method,
-                     "imp_lr"  = "Logistic Regression",
-                     "imp_rf"  = "Random Forest",
-                     "imp_xgb" = "XGBoost")
+    method  = case_match(method,
+                     "imp_lr"  ~ "Logistic Regression",
+                     "imp_rf"  ~ "Random Forest",
+                     "imp_xgb" ~ "XGBoost")
   ) %>%
   ggplot(aes(x = method, y = feature, fill = importance)) +
   geom_tile(color = "white") +
@@ -1152,10 +1153,10 @@ importance_comparison %>%
                names_to = "method", values_to = "importance") %>%
   mutate(
     feature = fct_reorder(feature, avg_importance),
-    method  = recode(method,
-                     "imp_lr"  = "Logistic Regression",
-                     "imp_rf"  = "Random Forest",
-                     "imp_xgb" = "XGBoost")
+    method  = case_match(method,
+                     "imp_lr"  ~ "Logistic Regression",
+                     "imp_rf"  ~ "Random Forest",
+                     "imp_xgb" ~ "XGBoost")
   ) %>%
   ggplot(aes(x = method, y = feature, fill = importance)) +
   geom_tile(color = "white") +
@@ -1219,9 +1220,20 @@ write_csv(importance_comparison, "models/importance_comparison.csv")
 cat("All models and metrics saved\n")
 ```
 
-# SCENARIO 4
+# Scenario 4 — Visual Classification: Heatmaps, Trees, and Cross-Model Structure
 
-# LR
+## Hypothesis
+
+While full models (LR, RF, XGBoost) achieve the highest accuracy using
+all features, simplified visual models — 2D decision-boundary heatmaps
+and shallow decision trees — can capture the dominant classification
+patterns with an acceptable accuracy loss. Furthermore, a hierarchically
+clustered feature-importance heatmap will reveal that (a) features
+naturally group into interpretable domains (rank, form, serve) and
+(b) parametric (LR) and non-parametric (RF, XGBoost) models form
+distinct clusters based on which features they rely on most.
+
+## 10.1 Logistic Regression Heatmaps
 
 ``` {r lr-heatmap}
 # Helper function to avoid repeating heatmap code
@@ -1377,7 +1389,7 @@ ggplot() +
 ```
 
 
-# scenario 4 take 2 - actully working and make sense
+## 10.2 Decision Trees and Model Comparison
 
 ``` {r lr-heatmap2, cache=TRUE}
 # ── Heatmap: LR trained on top 2 lasso features only ─────────────────────────
@@ -1576,6 +1588,110 @@ scenario4_metrics %>%
 
 ```
 
+## 10.3 Clustered Heatmap of Labelled Match Data
+
+The core visualization of Scenario 4: a hierarchically clustered
+heatmap of actual match data. Each row is a match from the validation
+set, each column is a feature (z-score scaled). Ward's D2 clustering
+is applied to both axes — rows cluster matches with similar feature
+profiles together, columns cluster correlated features together.
+Coloured annotation strips on the left show the actual outcome and
+model predictions, allowing direct comparison of visual clustering
+with model-based classification.
+
+```{r scenario4-data-heatmap, fig.width=14, fig.height=10}
+set.seed(12)
+n_sample <- 300
+sample_idx <- sample(nrow(val_data), n_sample)
+
+hm_features <- lasso_selected_features
+
+hm_mat <- val_data[sample_idx, ] %>%
+  select(all_of(hm_features)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  as.matrix()
+
+hm_scaled <- scale(hm_mat)
+
+rownames(hm_scaled) <- paste0("m", seq_len(n_sample))
+
+# ── Row annotations: actual outcome + model predictions ─────────────────────
+pred_xgb_sample <- factor(
+  if_else(pred_prob_xgb_lasso[sample_idx] > 0.5, "win", "loss"),
+  levels = c("loss", "win"))
+
+pred_dt_sample <- predict(
+  dt_d4,
+  val_data[sample_idx, ] %>% select(all_of(lasso_selected_features)),
+  type = "class")
+
+pred_lr_sample <- factor(
+  if_else(pred_prob_lr_lasso[sample_idx] > 0.5, "win", "loss"),
+  levels = c("loss", "win"))
+
+ann_row <- data.frame(
+  Actual   = val_data$did_win[sample_idx],
+  XGB      = ifelse(pred_xgb_sample == val_data$did_win[sample_idx],
+                    "Correct", "Wrong"),
+  Tree_d4  = ifelse(pred_dt_sample == val_data$did_win[sample_idx],
+                    "Correct", "Wrong"),
+  LR       = ifelse(pred_lr_sample == val_data$did_win[sample_idx],
+                    "Correct", "Wrong"),
+  row.names = rownames(hm_scaled)
+)
+
+ann_colors <- list(
+  Actual  = c("win" = "steelblue", "loss" = "tomato"),
+  XGB     = c("Correct" = "grey80", "Wrong" = "red3"),
+  Tree_d4 = c("Correct" = "grey80", "Wrong" = "red3"),
+  LR      = c("Correct" = "grey80", "Wrong" = "red3")
+)
+
+pheatmap(
+  hm_scaled,
+  clustering_method        = "ward.D2",
+  clustering_distance_rows = "euclidean",
+  clustering_distance_cols = "euclidean",
+  scale            = "none",
+  color            = colorRampPalette(c("tomato", "white", "steelblue"))(100),
+  annotation_row   = ann_row,
+  annotation_colors = ann_colors,
+  show_rownames    = FALSE,
+  fontsize_col     = 9,
+  angle_col        = 45,
+  main             = "Clustered heatmap of match data with model predictions",
+  border_color     = NA,
+  treeheight_row   = 50,
+  treeheight_col   = 40
+)
+```
+
+**Interpretation:**
+
+-   **Row clusters** group matches with similar feature profiles. If
+    the `Actual` colour strip aligns with the cluster structure — e.g.
+    one branch is predominantly blue (win) and the other red (loss) —
+    then the data has strong visual separability and even a simple
+    clustering captures the classification pattern.
+
+-   **Model annotation strips** (XGB, Tree, LR) show where each model
+    was correct (grey) or wrong (red). Matches where all three strips
+    are red are inherently difficult — no model captures their pattern.
+    Matches where only the tree is red but XGB is grey highlight
+    complexity that shallow trees cannot represent.
+
+-   **Column dendrogram** groups correlated features. Features that
+    cluster together share overlapping signal — this mirrors the VIF
+    analysis from preprocessing and shows which feature groups drive
+    the separation between win/loss clusters.
+
+-   **Comparison with decision trees:** The tree diagram (Section 10.2)
+    partitions the feature space with hard axis-aligned splits — each
+    leaf is a rectangle. The heatmap reveals that the actual data
+    structure is smoother and more continuous. Matches near the tree's
+    decision boundaries often appear in mixed clusters, showing where
+    the tree's discrete approximation loses information compared to the
+    full models.
 
 # LR with manual feature selection
 ``` {r clear fetuatures}
@@ -1690,7 +1806,7 @@ lr_alpha_tuning_all <- map_dfr(seq(0, 1, by = 0.1), function(a) {
            pred_prob, quiet = TRUE))))
 })
 
-best_lr_all <- lr_alpha_tuning_all %>% slice_max(auc, n = 1)
+best_lr_all <- lr_alpha_tuning_all %>% slice_max(auc, n = 1, with_ties = FALSE)
 cat("Best LR all features — alpha:", best_lr_all$alpha,
     "| AUC:", round(best_lr_all$auc, 4), "\n")
 
@@ -1734,7 +1850,7 @@ rf_tuning_all <- map_dfr(c(3, 5, 7, 9, 11), function(m) {
   })
 })
 
-best_rf_all <- rf_tuning_all %>% slice_max(auc, n = 1)
+best_rf_all <- rf_tuning_all %>% slice_max(auc, n = 1, with_ties = FALSE)
 cat("Best RF all features — mtry:", best_rf_all$mtry,
     "| ntree:", best_rf_all$ntree,
     "| AUC:", round(best_rf_all$auc, 4), "\n")
@@ -1786,7 +1902,7 @@ xgb_tuning_all <- map_dfr(1:nrow(xgb_grid), function(i) {
            pred_prob, quiet = TRUE))))
 })
 
-best_xgb_all <- xgb_tuning_all %>% slice_max(auc, n = 1)
+best_xgb_all <- xgb_tuning_all %>% slice_max(auc, n = 1, with_ties = FALSE)
 set.seed(12)
 xgb_best_all <- xgb.train(
   params = list(
