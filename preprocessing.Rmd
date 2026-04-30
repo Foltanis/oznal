@@ -37,6 +37,8 @@ library(corrplot)
 library(rcompanion)
 library(stringr)
 library(zoo)
+library(car)
+library(pheatmap)
 
 set.seed(12)
 ```
@@ -1479,6 +1481,74 @@ player_perspective %>%
 # but is automatically captured by tree splits in RF/XGBoost.
 ```
 
+# VIF NEED TO BE CHANGED USING TRAIN AND FINAL FEATURES
+
+
+``` {r vif-check}
+# VIF requires a fitted linear model
+# Use glm (not glmnet) just for VIF calculation
+vif_model <- glm(
+  did_win ~ .,
+  data   = train_data %>%
+    select(all_of(final_features), did_win) %>%
+    mutate(did_win = as.integer(did_win == "win")),
+  family = binomial
+)
+
+vif_values <- vif(vif_model) %>%
+  as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  rename(vif = ".") %>%
+  arrange(desc(vif)) %>%
+  mutate(concern = case_when(
+    vif > 10 ~ "High",
+    vif > 5  ~ "Moderate",
+    TRUE     ~ "Low"
+  ))
+
+vif_values %>%
+  knitr::kable(digits = 2, caption = "VIF — multicollinearity check")
+
+vif_values %>%
+  mutate(feature = fct_reorder(feature, vif),
+         concern = factor(concern, levels = c("Low","Moderate","High"))) %>%
+  ggplot(aes(x = feature, y = vif, fill = concern)) +
+  geom_col() +
+  geom_hline(yintercept = 5,  linetype = "dashed", color = "orange") +
+  geom_hline(yintercept = 10, linetype = "dashed", color = "red") +
+  coord_flip() +
+  scale_fill_manual(values = c("Low" = "steelblue",
+                                "Moderate" = "orange",
+                                "High" = "red")) +
+  theme_minimal() +
+  labs(title = "VIF — Variance Inflation Factor per feature",
+       subtitle = "Orange line = 5 (moderate) | Red line = 10 (high concern)",
+       x = "", y = "VIF", fill = "Concern")
+```
+
+# heat map need to be changed also TODO
+``` {r heatmap-corr}
+cor_mat <- train_data %>%
+  # select(all_of(final_features)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  cor(use = "pairwise.complete.obs")
+
+pheatmap(
+  cor_mat,
+  color            = colorRampPalette(c("tomato", "white", "steelblue"))(100),
+  breaks           = seq(-1, 1, length.out = 101),
+  clustering_method = "ward.D2",     # groups similar features together
+  display_numbers  = TRUE,           # show correlation values in cells
+  number_format    = "%.2f",         # 2 decimal places
+  fontsize_number  = 7,
+  fontsize_row     = 9,
+  fontsize_col     = 9,
+  angle_col        = 45,
+  main             = "Feature correlation heatmap — final features",
+  border_color     = "white"
+)
+
+```
 ## 15.7 Temporal stability of features
 
 If the distribution of key features shifts across years, a temporal

@@ -260,6 +260,7 @@ it ideal for the cross-family comparison required in Scenario 1.
 
 ```{r random-forest, cache=TRUE}
 # ── Partition A ──────────────────────────────────────────────────────────────
+set.seed(12)
 rf_A <- randomForest(
   x       = train_data %>% select(all_of(partition_A)) %>% mutate(across(everything(), as.numeric)),
   y       = train_data$did_win,
@@ -280,6 +281,7 @@ metrics_rf_A <- eval_metrics(pred_class_rf_A, pred_prob_rf_A,
                               val_data$did_win, "RF — Partition A")
 
 # ── Partition B ──────────────────────────────────────────────────────────────
+set.seed(12)
 rf_B <- randomForest(
   x       = train_data %>% select(all_of(partition_B)) %>% mutate(across(everything(), as.numeric)),
   y       = train_data$did_win,
@@ -365,7 +367,7 @@ params <- list(
   colsample_bytree = 0.8,       # feature subsampling per tree
   min_child_weight = 10         # minimum samples per leaf — reduces overfitting
 )
-
+set.seed(12)
 xgb_A <- xgb.train(
   params    = params,
   data      = dtrain_A,
@@ -396,6 +398,7 @@ X_val_B_xgb <- val_data %>%
 dtrain_B <- xgb.DMatrix(data = X_train_B_xgb, label = y_train_num)
 dval_B   <- xgb.DMatrix(data = X_val_B_xgb,   label = y_val_num)
 
+set.seed(12)
 xgb_B <- xgb.train(
   params    = params,
   data      = dtrain_B,
@@ -551,7 +554,7 @@ importance_comparison %>%
        x = "", y = "", fill = "Normalised\nImportance")
 ```
 
-```{r save-models and data}
+```{r save-models-and-data}
 
 # create models directory if it doesn't exist
 if (!dir.exists("models")) {
@@ -882,6 +885,7 @@ coef(lr_pca) %>%
 
 ```{r random-forest2, cache=TRUE}
 # ── lasso ──────────────────────────────────────────────────────────────
+set.seed(12)
 rf_lasso <- randomForest(
   x          = train_data %>% select(all_of(lasso_selected_features)) %>%
                  mutate(across(everything(), as.numeric)),
@@ -903,7 +907,7 @@ metrics_rf_lasso <- eval_metrics(pred_class_rf_lasso, pred_prob_rf_lasso,
                                   val_data$did_win, "RF — Lasso")
 
 # ── PCA partition ─────────────────────────────────────────────────────────────
-
+set.seed(12)
 rf_pca <- randomForest(
   x          = d_train_pca$X,
   y          = d_train_pca$y,
@@ -1042,7 +1046,7 @@ xgb.importance(model = xgb_pca) %>%
 
 ## 9.1 Metrics table
 
-```{r results-table}
+```{r results-table-lasso-pca}
 all_metrics <- bind_rows(
   metrics_lr_lasso,  metrics_lr_pca,
   metrics_rf_lasso,  metrics_rf_pca,
@@ -1162,15 +1166,13 @@ importance_comparison %>%
        x = "", y = "", fill = "Normalised\nImportance")
 ```
 
-```{r save-models and data}
+```{r save-models-and-data}
 
-# create models directory if it doesn't exist
-if (!dir.exists("models")) {
-  dir.create("models")
-}
+dir.create("models/lasso_pca", recursive = TRUE, showWarnings = FALSE)
+
 
 # Save all model objects
-saveRDS(lr_,  "models/lr_partition_A.rds")
+saveRDS(lr_A,  "models/lr_partition_A.rds")
 saveRDS(lr_B,  "models/lr_partition_B.rds")
 saveRDS(rf_A,  "models/rf_partition_A.rds")
 saveRDS(rf_B,  "models/rf_partition_B.rds")
@@ -1574,37 +1576,6 @@ scenario4_metrics %>%
 
 ```
 
-# trees distribution to sum
-``` {r tree-distribution}
-# Show what each tree contributes numerically
-# xgb.model.dt.tree() extracts all trees as a data frame
-all_trees <- xgb.model.dt.tree(model = xgb_B)
-
-# Each tree's leaf values — these are the numbers being summed
-tree_contributions <- all_trees %>%
-  filter(Feature == "Leaf") %>%           # only leaf nodes
-  group_by(Tree) %>%
-  summarise(
-    n_leaves    = n(),
-    mean_abs_contribution = mean(abs(Quality)),  # Quality = leaf value
-    max_contribution      = max(abs(Quality))
-  ) %>%
-  mutate(cumulative_effect = cumsum(mean_abs_contribution))
-
-# Plot how much each tree adds to the ensemble
-tree_contributions %>%
-  filter(Tree <= 50) %>%               # first 50 trees
-  ggplot(aes(x = Tree, y = mean_abs_contribution)) +
-  geom_col(fill = "darkorange", alpha = 0.7) +
-  geom_line(aes(y = cumulative_effect / max(cumulative_effect) *
-                  max(mean_abs_contribution)),
-            color = "red", linewidth = 1) +
-  theme_minimal() +
-  labs(title = "XGBoost — Individual tree contributions (first 50 trees)",
-       subtitle = "Bars = mean absolute leaf value per tree | Red = cumulative",
-       x = "Tree number", y = "Mean absolute contribution")
-```
-
 
 # LR with manual feature selection
 ``` {r clear fetuatures}
@@ -1681,6 +1652,189 @@ lr_metrics %>%
   knitr::kable(digits = 4,
                caption = "Scenario 4 — Visual models vs full Scenario 1 models")
 ```
+# TUNING 
+
+``` {r tuning-lr-threshold}
+
+
+X_train_all_mat <- train_data %>%
+  select(all_of(partition_B)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  as.matrix()
+
+X_val_all_mat <- val_data %>%
+  select(all_of(partition_B)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  as.matrix()
+
+dtrain_all <- xgb.DMatrix(data  = X_train_all_mat, label = y_train_num)
+dval_all   <- xgb.DMatrix(data  = X_val_all_mat,   label = y_val_num)
+
+# ── LR tuning on all features ─────────────────────────────────────────────────
+lr_alpha_tuning_all <- map_dfr(seq(0, 1, by = 0.1), function(a) {
+  set.seed(12)
+  cv_fit <- cv.glmnet(d_train_B$X, d_train_B$y,
+                      family = "binomial", alpha = a, nfolds = 5)
+  fit    <- glmnet(d_train_B$X, d_train_B$y,
+                   family = "binomial", alpha = a,
+                   lambda = cv_fit$lambda.min)
+
+  pred_prob  <- predict(fit, d_val_B$X, type = "response")[, 1]
+  pred_class <- factor(if_else(pred_prob > 0.5, "win", "loss"),
+                       levels = c("loss", "win"))
+
+  tibble(alpha = a, lambda = cv_fit$lambda.min,
+         accuracy = mean(pred_class == val_data$did_win),
+         auc = as.numeric(auc(roc(
+           as.numeric(val_data$did_win == "win"),
+           pred_prob, quiet = TRUE))))
+})
+
+best_lr_all <- lr_alpha_tuning_all %>% slice_max(auc, n = 1)
+cat("Best LR all features — alpha:", best_lr_all$alpha,
+    "| AUC:", round(best_lr_all$auc, 4), "\n")
+
+set.seed(12)
+cv_lr_best_all <- cv.glmnet(d_train_B$X, d_train_B$y,
+                              family = "binomial",
+                              alpha  = best_lr_all$alpha,
+                              nfolds = 5)
+lr_best_all <- glmnet(d_train_B$X, d_train_B$y,
+                      family = "binomial",
+                      alpha  = best_lr_all$alpha,
+                      lambda = cv_lr_best_all$lambda.min)
+
+pred_prob_lr_best_all  <- predict(lr_best_all, d_val_B$X,
+                                   type = "response")[, 1]
+pred_class_lr_best_all <- factor(
+  if_else(pred_prob_lr_best_all > 0.5, "win", "loss"),
+  levels = c("loss", "win"))
+
+# ── RF tuning on all features ─────────────────────────────────────────────────
+rf_tuning_all <- map_dfr(c(3, 5, 7, 9, 11), function(m) {
+  map_dfr(c(300, 500), function(n) {
+    set.seed(12)
+    rf_tune <- randomForest(
+      x     = train_data %>% select(all_of(partition_B)) %>%
+                mutate(across(everything(), as.numeric)),
+      y     = train_data$did_win,
+      ntree = n, mtry = m, importance = FALSE
+    )
+    pred_prob  <- predict(rf_tune,
+      val_data %>% select(all_of(partition_B)) %>%
+        mutate(across(everything(), as.numeric)),
+      type = "prob")[, "win"]
+    pred_class <- factor(if_else(pred_prob > 0.5, "win", "loss"),
+                         levels = c("loss", "win"))
+    tibble(mtry = m, ntree = n,
+           accuracy = mean(pred_class == val_data$did_win),
+           auc = as.numeric(auc(roc(
+             as.numeric(val_data$did_win == "win"),
+             pred_prob, quiet = TRUE))))
+  })
+})
+
+best_rf_all <- rf_tuning_all %>% slice_max(auc, n = 1)
+cat("Best RF all features — mtry:", best_rf_all$mtry,
+    "| ntree:", best_rf_all$ntree,
+    "| AUC:", round(best_rf_all$auc, 4), "\n")
+
+set.seed(12)
+rf_best_all <- randomForest(
+  x          = train_data %>% select(all_of(partition_B)) %>%
+                 mutate(across(everything(), as.numeric)),
+  y          = train_data$did_win,
+  ntree      = best_rf_all$ntree,
+  mtry       = best_rf_all$mtry,
+  importance = TRUE
+)
+
+# ── XGBoost tuning on all features ───────────────────────────────────────────
+xgb_grid <- expand.grid(
+  eta              = c(0.01, 0.05, 0.1),
+  max_depth        = c(3, 4, 5, 6),
+  min_child_weight = c(5, 10, 20)
+)
+
+
+xgb_tuning_all <- map_dfr(1:nrow(xgb_grid), function(i) {
+  params_tune <- list(
+    objective        = "binary:logistic",
+    eval_metric      = "logloss",
+    eta              = xgb_grid$eta[i],
+    max_depth        = xgb_grid$max_depth[i],
+    min_child_weight = xgb_grid$min_child_weight[i],
+    subsample        = 0.8,
+    colsample_bytree = 0.8
+  )
+  set.seed(12)
+  xgb_tune <- xgb.train(
+    params = params_tune, data = dtrain_all,
+    nrounds = 500, watchlist = list(val = dval_all),
+    early_stopping_rounds = 20, verbose = 0
+  )
+  pred_prob  <- predict(xgb_tune, dval_all)
+  pred_class <- factor(if_else(pred_prob > 0.5, "win", "loss"),
+                       levels = c("loss", "win"))
+  tibble(eta = xgb_grid$eta[i],
+         max_depth = xgb_grid$max_depth[i],
+         min_child_weight = xgb_grid$min_child_weight[i],
+         best_nrounds = xgb_tune$best_iteration,
+         accuracy = mean(pred_class == val_data$did_win),
+         auc = as.numeric(auc(roc(
+           as.numeric(val_data$did_win == "win"),
+           pred_prob, quiet = TRUE))))
+})
+
+best_xgb_all <- xgb_tuning_all %>% slice_max(auc, n = 1)
+set.seed(12)
+xgb_best_all <- xgb.train(
+  params = list(
+    objective        = "binary:logistic",
+    eval_metric      = "logloss",
+    eta              = best_xgb_all$eta,
+    max_depth        = best_xgb_all$max_depth,
+    min_child_weight = best_xgb_all$min_child_weight,
+    subsample        = 0.8,
+    colsample_bytree = 0.8
+  ),
+  data = dtrain_all, nrounds = best_xgb_all$best_nrounds,
+  watchlist = list(val = dval_all),
+  early_stopping_rounds = 20, verbose = 0
+)
+pred_prob_xgb_best_all  <- predict(xgb_best_all, dval_all)
+pred_class_xgb_best_all <- factor(
+  if_else(pred_prob_xgb_best_all > 0.5, "win", "loss"),
+  levels = c("loss", "win"))
+
+# ── Final summary table ───────────────────────────────────────────────────────
+pred_prob_rf_best_all  <- predict(rf_best_all,
+  val_data %>% select(all_of(partition_B)) %>%
+    mutate(across(everything(), as.numeric)),
+  type = "prob")[, "win"]
+pred_class_rf_best_all <- factor(
+  if_else(pred_prob_rf_best_all > 0.5, "win", "loss"),
+  levels = c("loss", "win"))
+
+bind_rows(
+  eval_metrics(pred_class_lr_lasso,      pred_prob_lr_lasso,
+               val_data$did_win, "LR  — lasso features, default"),
+  eval_metrics(pred_class_rf_lasso,      pred_prob_rf_lasso,
+               val_data$did_win, "RF  — lasso features, default"),
+  eval_metrics(pred_class_xgb_lasso,     pred_prob_xgb_lasso,
+               val_data$did_win, "XGB — lasso features, default"),
+  eval_metrics(pred_class_lr_best_all,   pred_prob_lr_best_all,
+               val_data$did_win, "LR  — all features, tuned"),
+  eval_metrics(pred_class_rf_best_all,   pred_prob_rf_best_all,
+               val_data$did_win, "RF  — all features, tuned"),
+  eval_metrics(pred_class_xgb_best_all,  pred_prob_xgb_best_all,
+               val_data$did_win, "XGB — all features, tuned")
+) %>%
+  knitr::kable(digits = 4,
+               caption = "Tuning summary — lasso features vs all features")
+```
+
+
 
 ------------------------------------------------------------------------
 
