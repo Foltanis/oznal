@@ -1,0 +1,2257 @@
+---
+title: "ATP Match Outcome Prediction — Modelling"
+author: "Stefan Foltan"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: show
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width  = 10,
+  fig.height = 6
+)
+```
+
+# 1. Setup
+
+```{r libraries}
+library(tidyverse)
+library(dplyr)
+library(magrittr)
+library(caret)
+library(glmnet)   
+library(randomForest)
+library(xgboost)
+library(pROC)         
+library(vip)          
+library(corrplot)
+library(jsonlite)
+library(factoextra) 
+library(rpart)
+library(rpart.plot)
+library(ggplot2)
+library(patchwork)
+library(pheatmap)
+
+set.seed(12)
+
+
+```
+
+------------------------------------------------------------------------
+
+# 2. Load Data and Feature Lists
+
+```{r load}
+# We load the processed datasets and the feature lists created in the preprocessing notebook.
+train_data <- read_csv("processed/train_data.csv")
+val_data   <- read_csv("processed/val_data.csv")
+test_data  <- read_csv("processed/test_data.csv")
+feature_lists <- readRDS("processed/feature_lists.rds")
+
+# Restore factor target
+train_data %<>% mutate(did_win = factor(did_win, levels = c("loss", "win")))
+val_data   %<>% mutate(did_win = factor(did_win, levels = c("loss", "win")))
+test_data  %<>% mutate(did_win = factor(did_win, levels = c("loss", "win")))
+
+cat("Train rows:", nrow(train_data), "\n")
+cat("Val rows:  ", nrow(val_data),   "\n")
+cat("Test rows: ", nrow(test_data),  "\n")
+cat("Features available:", length(feature_lists$all), "\n")
+```
+
+------------------------------------------------------------------------
+
+# 3. Feature Partitions
+
+We firstly define two partitions as our hypothesis suggest. Training the
+same three models on both partitions allows us to answer: *"While ATP
+match outcomes are primarily determined by relative player ranking,
+historically engineered form and serve-style features provide measurable
+additional predictive power, and the relative contribution of each
+feature class differs across model families."*
+
+```{r partitions}
+# Partition A: baseline pre-match info only (known before match starts with certainty)
+partition_A <- feature_lists$main
+
+# Partition B: baseline + all engineered rolling/historical features
+partition_B <- feature_lists$all
+
+cat("Partition A features:", length(partition_A), "\n")
+cat("Partition B features:", length(partition_B), "\n")
+```
+
+------------------------------------------------------------------------
+
+# 4. Helper Functions
+
+```{r helpers}
+# Prepare X matrix and y vector for a given partition and dataset
+prepare_data <- function(data, features, target = "did_win") {
+  X <- data %>%
+    select(all_of(features)) %>%
+    mutate(across(everything(), as.numeric)) %>%
+    as.matrix()
+  y <- data[[target]]
+  list(X = X, y = y)
+}
+
+# Compute and print classification metrics
+eval_metrics <- function(pred_class, pred_prob, actual, label = "") {
+  cm  <- confusionMatrix(pred_class, actual, positive = "win")
+  roc <- roc(as.numeric(actual == "win"), pred_prob, quiet = TRUE)
+
+  tibble(
+    model     = label,
+    accuracy  = cm$overall["Accuracy"],
+    precision = cm$byClass["Precision"],
+    recall    = cm$byClass["Recall"],
+    f1        = cm$byClass["F1"],
+    auc       = as.numeric(auc(roc))
+  )
+}
+
+# Baseline: always predict the majority class (50% with balanced data)
+baseline_acc <- max(prop.table(table(val_data$did_win)))
+cat("Baseline accuracy (majority class):", round(baseline_acc * 100, 1), "%\n")
+# This is really weak baseline for our use — it just reflects class imbalance. We need something better and more meaningful
+
+# Practical baseline: always predict better-ranked player wins
+rank_baseline <- val_data %>%
+  mutate(pred = if_else(rank_diff > 0, "win", "loss"),
+         pred = factor(pred, levels = c("loss", "win"))) %>%
+  summarise(acc = mean(pred == did_win))
+cat("Rank heuristic baseline accuracy:  ", round(rank_baseline$acc * 100, 2), "%\n")
+
+# Rank points baseline
+rank_points_baseline <- val_data %>%
+  mutate(pred = if_else(rank_points_diff > 0, "win", "loss"),
+         pred = factor(pred, levels = c("loss", "win"))) %>%
+  summarise(acc = mean(pred == did_win))
+cat("Rank points heuristic baseline accuracy:", round(rank_points_baseline$acc * 100, 2), "%\n")
+
+```
+
+These naive baselines choosing winner based on rank or rank points are
+much stronger than the majority class. They reflect the real-world
+heuristic that better-ranked players are more likely to win. These
+baselines have almost same accuracy because rank and rank points are
+highly correlated. Our models need to beat these baselines to show they
+are learning something meaningful about match outcomes beyond just
+player rankings.
+
+------------------------------------------------------------------------
+
+# 5. Model 1 — Logistic Regression
+
+## Why Logistic Regression?
+
+Logistic Regression is a **parametric, linear** model. It estimates a
+coefficient for each feature, making it fully interpretable — you can
+directly read which features increase or decrease the probability of
+winning. It serves as our linear baseline and represents the
+"parametric" family of methods. Its assumptions (linearity, no
+multicollinearity) are worth testing on this data, and violations
+justify the non-parametric methods that follow.
+
+We use L2 regularization (ridge penalty) via `glmnet` to handle the
+moderate multicollinearity between features like `rank_diff` and
+`rank_ratio`, and between player/opponent absolute values and their
+differences.
+
+```{r logistic-regression}
+# ── Partition A ──────────────────────────────────────────────────────────────
+set.seed(12)
+d_train_A <- prepare_data(train_data, partition_A)
+d_val_A   <- prepare_data(val_data,   partition_A)
+
+# Cross-validated lambda selection on training set
+cv_lr_A <- cv.glmnet(
+  d_train_A$X, d_train_A$y,
+  family  = "binomial",
+  alpha   = 0,           # alpha=0 = ridge, alpha=1 = lasso
+  nfolds  = 5,
+  type.measure = "class"
+)
+
+# Training model with best min lambda so we use most of the features but still get some regularization
+lr_A <- glmnet(
+  d_train_A$X, d_train_A$y,
+  family = "binomial",
+  alpha  = 0,
+  lambda = cv_lr_A$lambda.min
+)
+
+# Predict probabilities and classes on validation set
+# Threshold of 0.5 is standard for binary classification, but we could adjust it based on ROC curve if needed we do that in tuneing phase also with 50/50 class balance we expect 0.5 to be reasonable
+pred_prob_lr_A  <- predict(lr_A, d_val_A$X, type = "response")[, 1]
+pred_class_lr_A <- factor(if_else(pred_prob_lr_A > 0.5, "win", "loss"),
+                           levels = c("loss", "win"))
+
+metrics_lr_A <- eval_metrics(pred_class_lr_A, pred_prob_lr_A,
+                              d_val_A$y, "LR — Partition A")
+
+# ── Partition B ──────────────────────────────────────────────────────────────
+# We repeat the same process for Partition B to see how the additional engineered features affect performance and which features are important in the more complex model.
+set.seed(12)
+d_train_B <- prepare_data(train_data, partition_B)
+d_val_B   <- prepare_data(val_data,   partition_B)
+
+cv_lr_B <- cv.glmnet(
+  d_train_B$X, d_train_B$y,
+  family = "binomial",
+  alpha  = 0,
+  nfolds = 5,
+  type.measure = "class"
+)
+
+lr_B <- glmnet(
+  d_train_B$X, d_train_B$y,
+  family = "binomial",
+  alpha  = 0,
+  lambda = cv_lr_B$lambda.min
+)
+
+pred_prob_lr_B  <- predict(lr_B, d_val_B$X, type = "response")[, 1]
+pred_class_lr_B <- factor(if_else(pred_prob_lr_B > 0.5, "win", "loss"),
+                           levels = c("loss", "win"))
+
+metrics_lr_B <- eval_metrics(pred_class_lr_B, pred_prob_lr_B,
+                              d_val_B$y, "LR — Partition B")
+
+# ── Coefficient plot (Partition B) ───────────────────────────────────────────
+# We focus on Partition B for the coefficient plot since it includes all features and have better results. We filter out near-zero coefficients (those shrunk by ridge) to highlight the most influential features. The plot shows both the magnitude and direction of each feature's effect on the odds of winning.
+lr_coefs <- coef(lr_B) %>%
+  as.matrix() %>%
+  as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  rename(coefficient = s0) %>%
+  filter(feature != "(Intercept)", abs(coefficient) > 0.01) %>%
+  arrange(desc(abs(coefficient)))
+
+lr_coefs %>%
+  slice_head(n = 20) %>%
+  mutate(
+    feature   = fct_reorder(feature, abs(coefficient)),
+    direction = if_else(coefficient > 0, "Positive", "Negative"),
+    # label position: push outside the bar end
+    label_pos = if_else(coefficient > 0,
+                        coefficient + 0.02,
+                       coefficient - 0.02),
+    label_text = sprintf("%+.3f", coefficient)  # +/- sign always shown
+  ) %>%
+  ggplot(aes(x = feature, y = coefficient, fill = direction)) +
+  geom_col() +
+  geom_text(aes(y = label_pos, label = label_text,
+                hjust = if_else(coefficient > 0, 0, 1)),
+            size = 3, color = "grey20") +
+  coord_flip() +
+  scale_fill_manual(values = c("Positive" = "steelblue",
+                                "Negative" = "tomato")) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.15, 0.15))  # extra space for labels
+  ) +
+  theme_minimal() +
+  labs(title = "Logistic Regression — Top 20 Coefficients (Partition B)",
+       x = "", y = "Coefficient", fill = "Direction")
+```
+
+The most informative feature is `diff_hold_pct` — the difference in serve hold percentage between the two players. Players who hold serve better are more likely to win, which is intuitive. The model also retained absolute hold percentages for each player separately, likely because the absolute values carry additional context beyond the difference alone — two players holding at 80% vs 60% is a fundamentally different match from 50% vs 30% despite identical difference. The same pattern appears for surface win rate. 
+
+For first serve percentage only `player_1stserve_pct` survived, suggesting the opponent's value adds less marginal information here.
+
+Rank features are absent from the top 20 despite being strong predictors in the baseline analysis. This is most likely a scaling artifact — `rank_diff` spans thousands of units while percentages span 0–1, so ridge shrinks rank coefficients heavily in raw units. This does not affect predictions since glmnet standardizes internally, but it makes raw coefficients incomparable across features. But for example `rank_ratio` shouldn't have this issue and model still doesnt value it as we would expected.
+
+
+
+
+
+
+------------------------------------------------------------------------
+
+# 6. Model 2 — Random Forest
+
+## Why Random Forest?
+
+Random Forest is a **non-parametric, ensemble** method. It builds many
+decision trees on bootstrap samples and averages their predictions.
+Unlike logistic regression it captures non-linear relationships and
+interactions automatically.
+
+Its feature importance scores provide a different lens on feature relevance than logistic regression coefficients.
+
+```{r random-forest, cache=TRUE}
+# ── Partition A ──────────────────────────────────────────────────────────────
+set.seed(12)
+rf_A <- randomForest(
+  x       = train_data %>% select(all_of(partition_A)) %>% mutate(across(everything(), as.numeric)),
+  y       = train_data$did_win,
+  ntree   = 500,
+  mtry    = floor(sqrt(length(partition_A))),  # standard: sqrt(p) for classification
+  importance = TRUE
+)
+
+# Predict classes and probabilities on validation set
+pred_class_rf_A <- predict(rf_A,
+  val_data %>% select(all_of(partition_A)) %>% mutate(across(everything(), as.numeric))
+)
+pred_prob_rf_A  <- predict(rf_A,
+  val_data %>% select(all_of(partition_A)) %>% mutate(across(everything(), as.numeric)),
+  type = "prob"
+)[, "win"]
+
+# Evaluate metrics for RF on Partition A
+metrics_rf_A <- eval_metrics(pred_class_rf_A, pred_prob_rf_A,
+                              val_data$did_win, "RF — Partition A")
+
+# ── Partition B ──────────────────────────────────────────────────────────────
+# Same process for Partition B to see how the additional features affect RF performance and which features are important in the more complex model.
+set.seed(12)
+# Same parameters for fair comparison, but we could tune ntree and mtry for better performance
+rf_B <- randomForest(
+  x       = train_data %>% select(all_of(partition_B)) %>% mutate(across(everything(), as.numeric)),
+  y       = train_data$did_win,
+  ntree   = 500,
+  mtry    = floor(sqrt(length(partition_B))),
+  importance = TRUE
+)
+
+# Predict classes and probabilities on validation set
+pred_class_rf_B <- predict(rf_B,
+  val_data %>% select(all_of(partition_B)) %>% mutate(across(everything(), as.numeric))
+)
+pred_prob_rf_B  <- predict(rf_B,
+  val_data %>% select(all_of(partition_B)) %>% mutate(across(everything(), as.numeric)),
+  type = "prob"
+)[, "win"]
+
+# Evaluate metrics for RF on Partition B
+metrics_rf_B <- eval_metrics(pred_class_rf_B, pred_prob_rf_B,
+                              val_data$did_win, "RF — Partition B")
+
+# ── Feature importance plot ───────────────────────────────────────────────────
+rf_imp <- importance(rf_B, type = 1) %>%   # decrease accuracy
+  as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  rename(importance = MeanDecreaseAccuracy) %>%
+  arrange(desc(importance))
+
+# We plot the top 20 features by mean decrease in accuracy. This shows which features, when permuted, cause the biggest drop in model performance — indicating they are most important for the RF's predictions. We can compare this list to the LR coefficients to see if the same features are important across both methods.
+rf_imp %>%
+  slice_head(n = 20) %>%
+  mutate(feature = fct_reorder(feature, importance)) %>%
+  ggplot(aes(x = feature, y = importance)) +
+  geom_col(fill = "forestgreen") +
+  coord_flip() +
+  theme_minimal() +
+  labs(title = "Random Forest — Top 20 Feature Importances (Partition B)",
+       subtitle = "Mean Decrease in Accuracy",
+       x = "", y = "Importance")
+```
+
+Random Forest feature importances tell a strikingly different story from Logistic Regression. The top feature is diff_matches_last_30d (64.2) — the fatigue difference between players — which barely appeared in LR. This makes sense for a tree-based model: fatigue likely has a threshold effect (e.g. playing 8+ matches in 30 days hurts performance noticeably, but 3 vs 5 barely matters), which RF captures naturally through splits while LR cannot.
+
+Rank-related features (rank_ratio, rank_points_diff, rank_diff) appear prominently at positions 2, 4, and 11 — confirming they are genuinely important predictors. Their absence from LR's top 20 was purely a scaling artifact as discussed earlier.
+
+Surface win rate features appear in both models, making these the most robust predictors — consistently informative regardless of model family.
+
+year appearing at position 16 is an interesting finding. RF has detected a temporal trend in the data — the sport or ranking system may have shifted subtly across 2015–2024 in ways that affect match predictability. This warrants caution when applying the model beyond the training period.
+
+
+------------------------------------------------------------------------
+
+# 7. Model 3 — Gradient Boosting (XGBoost)
+
+## Why XGBoost?
+
+XGBoost is also **non-parametric and tree-based**, but unlike Random
+Forest it builds trees **sequentially** — each new tree corrects the
+errors of the previous ones. This often produces better accuracy than
+Random Forest on tabular data. It also has its own feature importance
+measure (gain), giving us a third perspective on feature relevance to compare
+against LR coefficients and RF importance.
+
+Including two tree-based methods alongside LR lets us
+test whether the non-parametric family consistently agrees on which
+features matter, or whether the two tree methods diverge — which would
+be an interesting finding about model sensitivity.
+
+```{r xgboost, cache=TRUE}
+# XGBoost requires numeric matrix and binary 0/1 target
+y_train_num <- as.integer(train_data$did_win == "win")
+y_val_num   <- as.integer(val_data$did_win   == "win")
+
+# ── Partition A ──────────────────────────────────────────────────────────────
+# We prepare the data as numeric matrices and create DMatrix objects for XGBoost. We use the same parameters for both partitions to ensure a fair comparison.
+X_train_A_xgb <- train_data %>%
+  select(all_of(partition_A)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  as.matrix()
+
+X_val_A_xgb <- val_data %>%
+  select(all_of(partition_A)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  as.matrix()
+
+dtrain_A <- xgb.DMatrix(data = X_train_A_xgb, label = y_train_num)
+dval_A   <- xgb.DMatrix(data = X_val_A_xgb,   label = y_val_num)
+
+# Initial parameters follow established XGBoost defaults for binary classification on tabular data. We use a moderate learning rate (eta) to allow the model to learn gradually, and we set max_depth to 5 to prevent overfitting while still capturing interactions. Subsampling parameters (subsample and colsample_bytree) add randomness to reduce overfitting. The min_child_weight of 10 ensures that leaves have enough samples, which also helps with generalization.
+params <- list(
+  objective        = "binary:logistic",
+  eval_metric      = "logloss",
+  eta              = 0.05,      # learning rate
+  max_depth        = 5,         # tree depth
+  subsample        = 0.8,       # row subsampling per tree
+  colsample_bytree = 0.8,       # feature subsampling per tree
+  min_child_weight = 10         # minimum samples per leaf
+)
+set.seed(12)
+xgb_A <- xgb.train(
+  params    = params,
+  data      = dtrain_A,
+  nrounds   = 300,
+  watchlist = list(val = dval_A),
+  early_stopping_rounds = 20,   # stop if no improvement for 20 rounds
+  verbose   = 0
+)
+
+# Trashhold remains same as 0.5 for consistency.
+pred_prob_xgb_A  <- predict(xgb_A, dval_A)
+pred_class_xgb_A <- factor(if_else(pred_prob_xgb_A > 0.5, "win", "loss"),
+                            levels = c("loss", "win"))
+
+metrics_xgb_A <- eval_metrics(pred_class_xgb_A, pred_prob_xgb_A,
+                               val_data$did_win, "XGB — Partition A")
+
+# ── Partition B ──────────────────────────────────────────────────────────────
+X_train_B_xgb <- train_data %>%
+  select(all_of(partition_B)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  as.matrix()
+
+X_val_B_xgb <- val_data %>%
+  select(all_of(partition_B)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  as.matrix()
+
+dtrain_B <- xgb.DMatrix(data = X_train_B_xgb, label = y_train_num)
+dval_B   <- xgb.DMatrix(data = X_val_B_xgb,   label = y_val_num)
+
+set.seed(12)
+xgb_B <- xgb.train(
+  params    = params,
+  data      = dtrain_B,
+  nrounds   = 300,
+  watchlist = list(val = dval_B),
+  early_stopping_rounds = 20,
+  verbose   = 0
+)
+
+pred_prob_xgb_B  <- predict(xgb_B, dval_B)
+pred_class_xgb_B <- factor(if_else(pred_prob_xgb_B > 0.5, "win", "loss"),
+                            levels = c("loss", "win"))
+
+metrics_xgb_B <- eval_metrics(pred_class_xgb_B, pred_prob_xgb_B,
+                               val_data$did_win, "XGB — Partition B")
+
+# ── Feature importance plot ───────────────────────────────────────────────────
+# XGBoost's gain importance measures how much each feature contributes to reducing the loss across all trees. We plot the top 20 features by gain to see which ones are most influential in the XGBoost model and compare them to the LR and RF importance rankings.
+xgb_imp <- xgb.importance(model = xgb_B) %>%
+  as_tibble() %>%
+  slice_head(n = 20) %>%
+  mutate(Feature = fct_reorder(Feature, Gain))
+
+xgb_imp %>%
+  ggplot(aes(x = Feature, y = Gain)) +
+  geom_col(fill = "darkorange") +
+  coord_flip() +
+  theme_minimal() +
+  labs(title = "XGBoost — Top 20 Feature Importances by Gain (Partition B)",
+       x = "", y = "Gain")
+```
+
+
+XGBoost's top features are somewhat similar to RF, with `rank_ratio`, `diff_matches_last_30d`, and `rank_points_diff` appearing at the top. However, XGBoost also highlights `year` and `age_diff` as important features, which were not as prominent in RF. This suggests that XGBoost may be capturing some temporal trends and age-related effects that RF does not prioritize as much.
+------------------------------------------------------------------------
+
+# 8. Results Comparison
+
+## 8.1 Metrics table — all models, both partitions
+
+```{r results-table}
+all_metrics <- bind_rows(
+  metrics_lr_A,  metrics_lr_B,
+  metrics_rf_A,  metrics_rf_B,
+  metrics_xgb_A, metrics_xgb_B
+) %>%
+  mutate(across(where(is.numeric), ~ round(., 4)))
+
+all_metrics %>%
+  knitr::kable(caption = "Validation set performance — all models and partitions")
+```
+
+
+As we can see from table, with partition A features, all models perform similarly, with accuracies around 62-63% and AUCs around 0.68-0.70. This suggests that the baseline pre-match features have limited predictive power on their own. With partition B features, all models see a significant boost in performance, with accuracies around 70-75% and AUCs around 0.78-0.84. This indicates that the engineered historical and rolling features provide substantial additional predictive information beyond the baseline features. The tree-based models (RF and XGB) outperform logistic regression, especially with partition B, suggesting they are better at capturing the complex relationships in the data.
+
+
+## 8.3 ROC curves — Partition B
+
+```{r roc-curves}
+roc_lr  <- roc(as.numeric(val_data$did_win == "win"),
+               pred_prob_lr_B,  quiet = TRUE)
+roc_rf  <- roc(as.numeric(val_data$did_win == "win"),
+               pred_prob_rf_B,  quiet = TRUE)
+roc_xgb <- roc(as.numeric(val_data$did_win == "win"),
+               pred_prob_xgb_B, quiet = TRUE)
+
+# Base plot
+plot(roc_lr,  col = "steelblue",   lwd = 2,
+     main = "ROC Curves — Partition B (Validation Set)")
+plot(roc_rf,  col = "forestgreen", lwd = 2, add = TRUE)
+plot(roc_xgb, col = "darkorange",  lwd = 2, add = TRUE)
+abline(a = 0, b = 1, lty = 2, col = "grey")
+legend("bottomright",
+       legend = c(
+         paste0("LR  (AUC = ",  round(auc(roc_lr),  3), ")"),
+         paste0("RF  (AUC = ",  round(auc(roc_rf),  3), ")"),
+         paste0("XGB (AUC = ",  round(auc(roc_xgb), 3), ")")
+       ),
+       col = c("steelblue", "forestgreen", "darkorange"),
+       lwd = 2)
+```
+The ROC curves show that all models on partition B (all data) perform better than random (the diagonal line) or our baseline with ~62% accurecy, with XGBoost having the highest AUC, followed by Random Forest, and then Logistic Regression. This visualizes the superior discriminative ability of the tree-based models, especially XGBoost, in distinguishing between wins and losses.
+
+
+## 8.4 Cross-model feature importance comparison
+
+Identifying features that remain
+informative across both the parametric family (LR) and the
+non-parametric family (RF, XGB). Features appearing in the top 10 of all
+three methods are the most robust predictors.
+
+```{r importance-comparison-partitionAB}
+# Normalise importances to 0-1 scale for fair comparison
+lr_top <- lr_coefs %>%
+  mutate(imp_norm = abs(coefficient) / max(abs(coefficient))) %>%
+  select(feature, imp_lr = imp_norm) %>%
+  slice_head(n = 15)
+
+rf_top <- rf_imp %>%
+  mutate(imp_norm = importance / max(importance)) %>%
+  select(feature, imp_rf = imp_norm) %>%
+  slice_head(n = 15)
+
+xgb_top <- xgb_imp %>%
+  mutate(imp_norm = Gain / max(Gain)) %>%
+  select(feature = Feature, imp_xgb = imp_norm) %>%
+  slice_head(n = 15)
+
+# Full join to see where methods agree
+importance_comparison <- lr_top %>%
+  full_join(rf_top,  by = "feature") %>%
+  full_join(xgb_top, by = "feature") %>%
+  mutate(across(starts_with("imp_"), ~ replace_na(., 0))) %>%
+  mutate(avg_importance = (imp_lr + imp_rf + imp_xgb) / 3) %>%
+  arrange(desc(avg_importance))
+
+importance_comparison %>%
+  knitr::kable(digits = 3,
+               caption = "Normalised feature importance across all three methods")
+
+importance_comparison %>%
+  filter(avg_importance > 0.05) %>%    # remove near-zero features
+  pivot_longer(c(imp_lr, imp_rf, imp_xgb),
+               names_to = "method", values_to = "importance") %>%
+  mutate(
+  method = case_when(
+    method == "imp_lr"  ~ "Logistic Regression",
+    method == "imp_rf"  ~ "Random Forest",
+    method == "imp_xgb" ~ "XGBoost"
+  )
+) %>%
+  ggplot(aes(x = method, y = feature, fill = importance)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_gradient(low = "white", high = "steelblue") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 0, hjust = 0.5),
+    panel.grid  = element_blank()
+  ) +
+  labs(title    = "Feature Importance Heatmap Across Methods",
+       subtitle = "Features consistent across both method families are most robust",
+       x = "", y = "", fill = "Normalised\nImportance")
+```
+We can see comparison table where we can see effects which we have discussed before — `diff_surface_win_rate` is the only features that is consistently highly important across all three methods. 
+
+Rank-related features (rank_ratio, rank_points_diff) are highly important in RF and XGB. Fatigue (diff_matches_last_30d) is very important for the tree-based models.
+
+# 9 Feature space partitioning and dimensionality reduction
+
+## 9.1 Lasso regression for feature selection
+
+Lasso regression (L1 regularization) can shrink some coefficients to zero, effectively performing feature selection. This is especially useful when we have a large number of features, as it helps identify the most important ones while reducing overfitting. We apply lasso to the full feature set (Partition B) to see which features are most influential in a linear model context and to potentially reduce the feature space for subsequent models.
+
+```{r lasso}
+# Lasso on full feature set
+cv_lasso <- cv.glmnet(
+  d_train_B$X, d_train_B$y,
+  family = "binomial",
+  alpha  = 1,          
+  nfolds = 5
+)
+
+coefs <- coef(cv_lasso, s = "lambda.min")
+
+lasso_coefs <- data.frame(
+  feature = rownames(coefs),
+  coefficient = coefs[,1]
+)
+
+lasso_coefs <- lasso_coefs %>%
+  dplyr::filter(coefficient != 0, feature != "(Intercept)")
+
+# sort by coeficient magnitude
+lasso_coefs <- lasso_coefs %>%
+  arrange(desc(abs(coefficient)))
+
+# Apply threshold to lasso selected features
+lasso_coefs %>%
+  mutate(
+    feature   = fct_reorder(feature, abs(coefficient)),
+    direction = if_else(coefficient > 0, "Positive", "Negative")
+  ) %>%
+  ggplot(aes(x = feature, y = coefficient, fill = direction)) +
+  geom_col() +
+  geom_hline(yintercept =  0.05, linetype = "dashed", color = "grey40") +
+  geom_hline(yintercept = -0.05, linetype = "dashed", color = "grey40") +
+  coord_flip() +
+  scale_fill_manual(values = c("Positive" = "steelblue", "Negative" = "tomato")) +
+  theme_minimal() +
+  labs(title = "Lasso Coefficients with threshold lines (±0.05)",
+       x = "", y = "Coefficient", fill = "Direction")
+
+threshold <- 0.05  #removes features with negligible effect
+
+lasso_final <- lasso_coefs %>%
+  filter(abs(coefficient) >= threshold) %>%
+  arrange(desc(abs(coefficient)))
+
+cat("Features after threshold:", nrow(lasso_final), "\n")
+lasso_final
+
+# Extract just the feature names for modelling
+lasso_selected_features <- lasso_coefs %>%
+  filter(abs(coefficient) >= threshold) %>%
+  pull(feature)
+```
+
+
+We reduced the feature space from 61 to 13 features using lasso regression, which should help improve model interpretability and potentially reduce overfitting in subsequent models. The selected features are those with the strongest linear relationships to the target variable, as determined by the lasso's ability to shrink less important coefficients to zero. Additionally we used trashold of 0.05 to remove features with very small coefficients that likely have negligible impact on predictions, further simplifying the model.
+
+
+
+## 9.2 PCA for dimensionality reduction
+
+The second approach to dimensionality reduction is Principal Component Analysis (PCA). PCA transforms the original features into a new set of uncorrelated components that capture the maximum variance in the data. This can help reduce multicollinearity and simplify the feature space while retaining most of the information. We apply PCA to Partition B to see how many components are needed to explain a high percentage of the variance and to understand which original features contribute most to the principal components.
+
+```{r PCA}
+# Scale is critical — PCA is sensitive to feature scale
+
+pca_model <- prcomp(
+  train_data %>%
+    select(all_of(partition_B)) %>%
+    mutate(across(everything(), as.numeric)),
+  center = TRUE,
+  scale. = TRUE
+)
+
+# Scree plot — we can look for elbow
+fviz_eig(pca_model,
+         addlabels = TRUE,
+         ncp       = 20,
+         main      = "Scree Plot — Variance explained per component")
+
+# Cumulative variance table
+cumvar <- tibble(
+  component   = 1:length(pca_model$sdev),
+  variance    = pca_model$sdev^2 / sum(pca_model$sdev^2),
+  cum_variance = cumsum(variance)
+)
+
+# Find cutoffs
+cat("Components for 80% variance:", which(cumvar$cum_variance >= 0.80)[1], "\n")
+cat("Components for 90% variance:", which(cumvar$cum_variance >= 0.90)[1], "\n")
+cat("Components for 95% variance:", which(cumvar$cum_variance >= 0.95)[1], "\n")
+
+# Plot cumulative variance
+cumvar %>%
+  filter(component <= 50) %>%
+  ggplot(aes(x = component, y = cum_variance)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "steelblue", size = 2) +
+  geom_hline(yintercept = c(0.80, 0.90, 0.95),
+             linetype = "dashed", color = "grey40") +
+  annotate("text", x = 25, y = 0.81, label = "80%", color = "grey40") +
+  annotate("text", x = 25, y = 0.91, label = "90%", color = "grey40") +
+  annotate("text", x = 25, y = 0.96, label = "95%", color = "grey40") +
+  theme_minimal() +
+  labs(title = "Cumulative variance explained by PCA components",
+       x = "Number of components", y = "Cumulative variance")
+
+# We choose to take 38 components to retain almost 95% of the variance, which is a common threshold for balancing dimensionality reduction with information retention. This means we can reduce our feature space from 61 original features to 38 principal components while still capturing the majority of the variance in the data. And its also number of features in Partition A, so we can compare performance of PCA-reduced Partition B to original Partition A to see if dimensionality reduction helps or hurts.
+
+n_components <- 38
+cat("Using", n_components, "components\n")
+
+# Loading plot for PC1 and PC2 — shows which original features drive each component
+fviz_contrib(pca_model, choice = "var", axes = 1, top = 15,
+             title = "PC1 — Feature contributions")
+
+fviz_contrib(pca_model, choice = "var", axes = 2, top = 15,
+             title = "PC2 — Feature contributions")
+
+# Equation for each PC — show top contributing features with their weights
+print_pc_equation <- function(pca_model, pc_num, top_n = 10) {
+  loadings <- pca_model$rotation[, pc_num] %>%
+    as.data.frame() %>%
+    rownames_to_column("feature") %>%
+    rename(weight = ".") %>%
+    arrange(desc(abs(weight))) %>%
+    slice_head(n = top_n)
+  
+  cat("\n══ PC", pc_num, "equation (top", top_n, "features) ══\n")
+  cat("PC", pc_num, "=\n")
+  for (i in 1:nrow(loadings)) {
+    sign <- if_else(loadings$weight[i] >= 0, "+", "")
+    cat(sprintf("  %s%.4f × %s\n", sign, loadings$weight[i], loadings$feature[i]))
+  }
+  cat("  + ... (remaining features with smaller weights)\n")
+  
+  loadings
+}
+
+#  Print equations for the first 10 PCAs
+for (i in 1:10) {
+  print_pc_equation(pca_model, pc_num = i, top_n = 8)
+}
+
+#  Alternative visualisation of top feature weights for first 4 PCs
+pca_model$rotation[, 1:4] %>%
+  as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  pivot_longer(-feature, names_to = "component", values_to = "loading") %>%
+  group_by(component) %>%
+  slice_max(abs(loading), n = 10) %>%
+  ungroup() %>%
+  mutate(
+    feature   = tidytext::reorder_within(feature, abs(loading), component),
+    direction = if_else(loading > 0, "Positive", "Negative")
+  ) %>%
+  ggplot(aes(x = feature, y = loading, fill = direction)) +
+  geom_col() +
+  tidytext::scale_x_reordered() +
+  coord_flip() +
+  facet_wrap(~ component, scales = "free_y") +
+  scale_fill_manual(values = c("Positive" = "steelblue", "Negative" = "tomato")) +
+  theme_minimal() +
+  labs(title = "PCA — Top feature weights per component",
+       subtitle = "Each panel shows the equation for one principal component",
+       x = "", y = "Loading (weight)", fill = "Direction")
+
+# Critical: fit PCA only on train, apply same transformation to val and test
+
+transform_pca <- function(data, pca_model, n_comp, features) {
+  data %>%
+    select(all_of(features)) %>%
+    mutate(across(everything(), as.numeric)) %>%
+    predict(pca_model, newdata = .) %>%
+    as_tibble() %>%
+    select(1:n_comp)
+}
+
+train_pca <- transform_pca(train_data, pca_model, n_components, partition_B)
+val_pca   <- transform_pca(val_data,   pca_model, n_components, partition_B)
+test_pca  <- transform_pca(test_data,  pca_model, n_components, partition_B)
+
+# Add target back
+train_pca$did_win <- train_data$did_win
+val_pca$did_win   <- val_data$did_win
+test_pca$did_win  <- test_data$did_win
+
+cat("PCA training set dimensions:", nrow(train_pca), "×", ncol(train_pca) - 1, "\n")
+
+```
+From plots we can see how each PCA dimension add to the variance explained.
+
+Then first 10 PC equations show which original features contribute most to each component, giving us some interpretability of what each component represents in terms of the original features. We can also see that as a histograms, we can see in first 2 similar features as we saw in our models — surface win rates, hold percentages, rank features, and fatigue features all contribute to the top components, confirming their importance in the data structure. PC3 and PC4 other features not seen yet (models didnt add so much value to them) as hight and aces related features.
+
+Last graph show how comulativ variance is explained by adding more component, and we can see that 38 components are needed to lick 95% variance explained line, which is a common threshold for retaining most of the information while reducing dimensionality and it's same  number of features as in Partition A as we discussed before, so we can compare performance of PCA-reduced Partition B to original Partition A to see if dimensionality reduction helps or hurts.
+
+
+# 10 Models performence on lasso-selected features and PCA components
+
+We test same models on the lasso-selected features and on the PCA components to see how they perform compared to the full feature set. This also allows us to compare the interpretability of the lasso coefficients versus the PCA loadings (which are combinations of features). We will evaluate their performance using the same metrics and also look at their coefficients/feature importance to understand which features or components are driving predictions in each case.
+
+## 10.1 Logistic Regression on lasso-selected features and PCA components
+
+```{r logistic-regression2}
+# ── Partition lasso ──────────────────────────────────────────────────────────────
+set.seed(12)
+d_train_lasso <- prepare_data(train_data, lasso_selected_features)
+d_val_lasso   <- prepare_data(val_data,   lasso_selected_features)
+
+# Cross-validated lambda selection on training set
+cv_lr_lasso <- cv.glmnet(
+  d_train_lasso$X, d_train_lasso$y,
+  family  = "binomial",
+  alpha   = 0,           
+  nfolds  = 5,
+  type.measure = "class"
+)
+
+lr_lasso <- glmnet(
+  d_train_lasso$X, d_train_lasso$y,
+  family = "binomial",
+  alpha  = 0,
+  lambda = cv_lr_lasso$lambda.min
+)
+
+pred_prob_lr_lasso  <- predict(lr_lasso, d_val_lasso$X, type = "response")[, 1]
+pred_class_lr_lasso <- factor(if_else(pred_prob_lr_lasso > 0.5, "win", "loss"),
+                           levels = c("loss", "win"))
+
+metrics_lr_lasso <- eval_metrics(pred_class_lr_lasso, pred_prob_lr_lasso,
+                              d_val_lasso$y, "LR — Lasso")
+
+# ── Partition pca ──────────────────────────────────────────────────────────────
+# create string vector from PCA1 to PCA22
+pca_features_names <- paste0("PC", 1:n_components)
+
+d_train_pca <- prepare_data(train_pca, pca_features_names)
+d_val_pca   <- prepare_data(val_pca,   pca_features_names)
+
+cv_lr_pca <- cv.glmnet(
+  d_train_pca$X, d_train_pca$y,
+  family = "binomial",
+  alpha  = 0,
+  nfolds = 5,
+  type.measure = "class"
+)
+
+lr_pca <- glmnet(
+  d_train_pca$X, d_train_pca$y,
+  family = "binomial",
+  alpha  = 0,
+  lambda = cv_lr_pca$lambda.min
+)
+
+pred_prob_lr_pca  <- predict(lr_pca, d_val_pca$X, type = "response")[, 1]
+pred_class_lr_pca <- factor(if_else(pred_prob_lr_pca > 0.5, "win", "loss"),
+                           levels = c("loss", "win"))
+
+metrics_lr_pca <- eval_metrics(pred_class_lr_pca, pred_prob_lr_pca,
+                              d_val_pca$y, "LR — PCA")
+
+# ── Coefficient plot (Partition B) ───────────────────────────────────────────
+# Lasso partition coefficients
+coef(lr_lasso) %>%
+  as.matrix() %>% as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  rename(coefficient = s0) %>%
+  filter(feature != "(Intercept)") %>%
+  mutate(feature    = fct_reorder(feature, abs(coefficient)),
+         direction  = if_else(coefficient > 0, "Positive", "Negative")) %>%
+  ggplot(aes(x = feature, y = coefficient, fill = direction)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("Positive" = "steelblue", "Negative" = "tomato")) +
+  theme_minimal() +
+  labs(title = "LR Coefficients — Lasso partition",
+       x = "", y = "Coefficient (ridge-penalised)", fill = "Direction")
+
+# PCA partition: coefficient per component with original feature context
+coef(lr_pca) %>%
+  as.matrix() %>% as.data.frame() %>%
+  rownames_to_column("component") %>%
+  rename(coefficient = s0) %>%
+  filter(component != "(Intercept)") %>%
+  mutate(component = fct_reorder(component, abs(coefficient)),
+         direction = if_else(coefficient > 0, "Positive", "Negative")) %>%
+  ggplot(aes(x = component, y = coefficient, fill = direction)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("Positive" = "steelblue", "Negative" = "tomato")) +
+  theme_minimal() +
+  labs(title = "LR Coefficients — PCA partition",
+       subtitle = "Each bar = one principal component (not directly interpretable as original features)",
+       x = "", y = "Coefficient", fill = "Direction")
+
+# Weighted contribution of original features through PCA components
+
+```
+
+The lasso-selected features show a more interpretable set of coefficients and these are very similar to the original LR coefficients on Partition B, which is expected since lasso is a linear model and it selected features based on their linear relationship with the target. 
+
+The PCA coefficients are less interpretable since each component is a combination of original features, but we can see which components are most influential in the linear model context. 
+
+
+------------------------------------------------------------------------
+
+## 10.2 Random Forest on lasso-selected features and PCA components
+
+One parameter we change is `mtry` — the number of features randomly sampled as candidates at each split. The default for classification is `sqrt(p)`, which is a common choice to balance randomness and strength of individual trees. We keep `ntree` at 500 for a good number of trees without excessive training time.
+
+```{r random-forest2, cache=TRUE}
+# ── lasso ──────────────────────────────────────────────────────────────
+set.seed(12)
+rf_lasso <- randomForest(
+  x          = train_data %>% select(all_of(lasso_selected_features)) %>%
+                 mutate(across(everything(), as.numeric)),
+  y          = train_data$did_win,
+  ntree      = 500,
+  mtry       = floor(sqrt(length(lasso_selected_features))),
+  importance = TRUE
+)
+
+pred_class_rf_lasso <- predict(rf_lasso,
+  val_data %>% select(all_of(lasso_selected_features)) %>%
+    mutate(across(everything(), as.numeric)))
+pred_prob_rf_lasso  <- predict(rf_lasso,
+  val_data %>% select(all_of(lasso_selected_features)) %>%
+    mutate(across(everything(), as.numeric)),
+  type = "prob")[, "win"]
+
+metrics_rf_lasso <- eval_metrics(pred_class_rf_lasso, pred_prob_rf_lasso,
+                                  val_data$did_win, "RF — Lasso")
+
+# ── PCA partition ─────────────────────────────────────────────────────────────
+set.seed(12)
+rf_pca <- randomForest(
+  x          = d_train_pca$X,
+  y          = d_train_pca$y,
+  ntree      = 500,
+  mtry       = floor(sqrt(n_components)),
+  importance = TRUE
+)
+
+pred_class_rf_pca <- predict(rf_pca, d_val_pca$X)
+pred_prob_rf_pca  <- predict(rf_pca, d_val_pca$X,
+  type = "prob")[, "win"]
+
+metrics_rf_pca <- eval_metrics(pred_class_rf_pca, pred_prob_rf_pca,
+                                val_data$did_win, "RF — PCA")
+
+# ── Feature importance plots ──────────────────────────────────────────────────
+importance(rf_lasso, type = 1) %>%
+  as.data.frame() %>% rownames_to_column("feature") %>%
+  rename(importance = MeanDecreaseAccuracy) %>%
+  arrange(desc(importance)) %>%
+  mutate(feature = fct_reorder(feature, importance)) %>%
+  ggplot(aes(x = feature, y = importance)) +
+  geom_col(fill = "forestgreen") + coord_flip() + theme_minimal() +
+  labs(title = "RF Feature Importance — Lasso partition",
+       x = "", y = "Mean Decrease Accuracy")
+
+# For PCA: importance is per component — map back to original features via loadings
+rf_pca_imp <- importance(rf_pca, type = 1) %>%
+  as.data.frame() %>% rownames_to_column("component") %>%
+  rename(importance = MeanDecreaseAccuracy)
+
+# Weighted contribution of original features through PCA components
+pca_loadings_df <- pca_model$rotation[, 1:n_components] %>%
+  as.data.frame() %>% rownames_to_column("feature")
+
+original_feature_importance <- pca_loadings_df %>%
+  pivot_longer(-feature, names_to = "component", values_to = "loading") %>%
+  left_join(rf_pca_imp, by = "component") %>%
+  mutate(weighted_contribution = loading^2 * importance) %>%
+  group_by(feature) %>%
+  summarise(total_contribution = sum(weighted_contribution, na.rm = TRUE)) %>%
+  arrange(desc(total_contribution))
+
+original_feature_importance %>%
+  slice_head(n = 15) %>%
+  mutate(feature = fct_reorder(feature, total_contribution)) %>%
+  ggplot(aes(x = feature, y = total_contribution)) +
+  geom_col(fill = "forestgreen", alpha = 0.8) + coord_flip() + theme_minimal() +
+  labs(title = "RF — Original feature importance projected back from PCA",
+       subtitle = "Weighted by PC importance × loading squared",
+       x = "", y = "Weighted contribution")
+```
+
+The RF on lasso-selected features have also strongest feature `diff_matches_last_30d`, which is consistent with the original RF on Partition B, confirming its importance. `diff_surface_win_rate` is also present in the top features. Other features which were important in the original RF but not selected by lasso (like `rank_ratio`) are not present here, which suggests that their importance in the original RF may have been due to interactions or non-linear effects that lasso did not capture.
+
+
+We tried to interpret the PCA-based RF feature importance by projecting it back to the original features using the loadings. This gives us a weighted contribution of each original feature based on how much it contributes to the important PCA components. The top feature is `diff_surface_win_rate`, which was also important in the original RF and other models, but then there are many features related to where players come from which is not something we have seen before, and also not something that is directly interpretable in terms of player performance, so it may be capturing some latent structure in the data that is not easily explained by the original features. This highlights one of the challenges with PCA-based models — while they can capture complex patterns, interpreting the importance of original features can be more difficult compared to models trained on the original feature space or lasso-selected features.
+
+------------------------------------------------------------------------
+
+## 10.3 XGBoost on lasso-selected features and PCA components
+
+Also for XGBoost we use the same lasso-selected features and PCA components as inputs to see how it performs compared to the full feature set. We keep the same parameters as before, with `max_depth = 6` and `eta = 0.1`, which are common choices for a good balance of model complexity and training time. We also use early stopping based on validation performance to prevent overfitting.
+
+```{r xgboost2, cache=TRUE}
+X_train_lasso <- train_data %>% select(all_of(lasso_selected_features)) %>%
+  mutate(across(everything(), as.numeric)) %>% as.matrix()
+X_val_lasso   <- val_data   %>% select(all_of(lasso_selected_features)) %>%
+  mutate(across(everything(), as.numeric)) %>% as.matrix()
+
+y_train_num <- as.integer(train_data$did_win == "win")
+y_val_num   <- as.integer(val_data$did_win   == "win")
+
+dtrain_lasso <- xgb.DMatrix(data = X_train_lasso, label = y_train_num)
+dval_lasso   <- xgb.DMatrix(data = X_val_lasso,   label = y_val_num)
+
+# ── lasso  ──────────────────────────────────────────────────────────
+
+xgb_lasso <- xgb.train(
+  params    = params,
+  data      = dtrain_lasso,
+  nrounds   = 300,
+  watchlist = list(val = dval_lasso),
+  early_stopping_rounds = 20,   # stop if no improvement for 20 rounds
+  verbose   = 0
+)
+
+pred_prob_xgb_lasso  <- predict(xgb_lasso, dval_lasso)
+pred_class_xgb_lasso <- factor(if_else(pred_prob_xgb_lasso > 0.5, "win", "loss"),
+                                 levels = c("loss", "win"))
+metrics_xgb_lasso <- eval_metrics(pred_class_xgb_lasso, pred_prob_xgb_lasso,
+                                   val_data$did_win, "XGB — Lasso")
+
+# ── pca ──────────────────────────────────────────────────────────────
+X_train_pca_xgb <- as.matrix(d_train_pca$X)
+X_val_pca_xgb   <- as.matrix(d_val_pca$X)
+
+dtrain_pca <- xgb.DMatrix(
+  data  = X_train_pca_xgb,
+  label = y_train_num
+)
+
+dval_pca <- xgb.DMatrix(
+  data  = X_val_pca_xgb,
+  label = y_val_num
+)
+
+xgb_pca <- xgb.train(
+  params    = params,
+  data      = dtrain_pca,
+  nrounds   = 300,
+  watchlist = list(val = dval_pca),
+  early_stopping_rounds = 20,
+  verbose   = 0
+)
+
+pred_prob_xgb_pca  <- predict(xgb_pca, dval_pca)
+pred_class_xgb_pca <- factor(if_else(pred_prob_xgb_pca > 0.5, "win", "loss"),
+                               levels = c("loss", "win"))
+metrics_xgb_pca <- eval_metrics(pred_class_xgb_pca, pred_prob_xgb_pca,
+                                 val_data$did_win, "XGB — PCA")
+
+# ── Feature importance plot ───────────────────────────────────────────────────
+# ── Importance plots ──────────────────────────────────────────────────────────
+xgb.importance(model = xgb_lasso) %>%
+  as_tibble() %>% slice_head(n = 15) %>%
+  mutate(Feature = fct_reorder(Feature, Gain)) %>%
+  ggplot(aes(x = Feature, y = Gain)) +
+  geom_col(fill = "darkorange") + coord_flip() + theme_minimal() +
+  labs(title = "XGBoost Importance — Lasso partition",
+       x = "", y = "Gain")
+
+xgb.importance(model = xgb_pca) %>%
+  as_tibble() %>% slice_head(n = 15) %>%
+  mutate(Feature = fct_reorder(Feature, Gain)) %>%
+  ggplot(aes(x = Feature, y = Gain)) +
+  geom_col(fill = "darkorange") + coord_flip() + theme_minimal() +
+  labs(title = "XGBoost Importance — PCA partition (components)",
+       subtitle = "Component names not directly interpretable — see loading plot above",
+       x = "", y = "Gain")
+```
+The XGBoost lasso top features are `diff_surface_win_rate`, `diff_matches_last_30d`,  and then hold and 1st serve related features these are also top features in lasso random forest.
+
+  
+For PCA-based XGBoost, strongly dominates PC1 which is driven by rank points difference, hold percentage difference, recent form differences, surface win rate difference, tiebreak win rate difference, and fatigue (matches last 30d). This suggests that the most important latent factor captured by PCA and used by XGBoost is a combination of player ranking, recent performance, and surface-specific performance, which aligns with our understanding of key factors in tennis match outcomes.
+
+
+# 11. Results Comparison
+
+## 11.1 Metrics table
+
+```{r results-table-lasso-pca}
+all_metrics_lasso_pca <- bind_rows(
+  metrics_lr_lasso,  metrics_lr_pca,
+  metrics_rf_lasso,  metrics_rf_pca,
+  metrics_xgb_lasso, metrics_xgb_pca,
+  metrics_lr_B, metrics_rf_B, metrics_xgb_B
+)
+
+all_metrics_lasso_pca %>%
+  knitr::kable(caption = "Validation set — all models and partitions")
+
+```
+When we compare the models trained on lasso-selected features and PCA components to the original models trained on the full feature set (Partition B), we can see that both dimensionality reduction techniques lead to a decrease in performance compared to the full feature set, which is expected since we are reducing the amount of information available to the models. 
+
+However, the PCA-based models perform little better than the lasso-based models, but difference is 1 percentage point or less, which suggests that PCA is retaining more of the predictive information in the data compared to lasso, but using 25 more "features" (38 vs 13), which suggests that PCA is able to capture more of the variance in the data compared to lasso, which is more aggressive in feature selection. The original models on Partition B still outperform both dimensionality reduction approaches, indicating that while reducing dimensionality can help with interpretability and potentially reduce overfitting, it may also lead to loss of important information that affects model performance.
+
+## 9.3 ROC curves
+
+```{r roc-curves2}
+rocs <- list(
+  "LR  Lasso" = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_lr_lasso,  quiet = TRUE),
+  "RF  Lasso" = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_rf_lasso,  quiet = TRUE),
+  "XGB Lasso" = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_xgb_lasso, quiet = TRUE),
+  "LR  PCA"   = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_lr_pca,    quiet = TRUE),
+  "RF  PCA"   = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_rf_pca,    quiet = TRUE),
+  "XGB PCA"   = roc(as.numeric(val_data$did_win == "win"),
+                    pred_prob_xgb_pca,   quiet = TRUE)
+)
+
+colors <- c("steelblue", "forestgreen", "darkorange",
+            "steelblue4", "darkgreen", "orangered")
+
+plot(rocs[[1]], col = colors[1], lwd = 2,
+     main = "ROC Curves — Lasso (solid) vs PCA (dashed)")
+for (i in 2:3) plot(rocs[[i]], col = colors[i], lwd = 2, add = TRUE)
+for (i in 4:6) plot(rocs[[i]], col = colors[i], lwd = 2,
+                    lty = 2, add = TRUE)
+abline(a = 0, b = 1, lty = 3, col = "grey")
+legend("bottomright", cex = 0.8,
+       legend = paste0(names(rocs), " AUC=",
+                       sapply(rocs, function(r) round(auc(r), 3))),
+       col    = colors,
+       lty    = c(1,1,1,2,2,2),
+       lwd    = 2)
+```
+
+The ROC curves show that the PCA-based models (dashed lines) generally have better AUC than the lasso-based models (solid lines), which is consistent with the metrics table. But still both are below the original models on Partition B, and with small differences between them.
+
+## 9.4 Cross-model feature importance comparison (Lasso partition)
+
+Features that appear important across all three methods are the most
+robust predictors. This comparison is only meaningful for the lasso
+partition — PCA components are not directly comparable across models
+since they represent the same mathematical transformation.
+
+```{r importance-comparison-lasso-pca}
+lr_imp <- coef(lr_lasso) %>%
+  as.matrix() %>% as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  rename(coefficient = s0) %>%
+  filter(feature != "(Intercept)") %>%
+  mutate(imp_lr = abs(coefficient) / max(abs(coefficient))) %>%
+  select(feature, imp_lr)
+
+rf_imp_df <- importance(rf_lasso, type = 1) %>%
+  as.data.frame() %>% rownames_to_column("feature") %>%
+  rename(importance = MeanDecreaseAccuracy) %>%
+  mutate(imp_rf = importance / max(importance)) %>%
+  select(feature, imp_rf)
+
+xgb_imp_df <- xgb.importance(model = xgb_lasso) %>%
+  as_tibble() %>%
+  mutate(imp_xgb = Gain / max(Gain)) %>%
+  select(feature = Feature, imp_xgb)
+
+importance_comparison <- lr_imp %>%
+  full_join(rf_imp_df,  by = "feature") %>%
+  full_join(xgb_imp_df, by = "feature") %>%
+  mutate(across(starts_with("imp_"), ~ replace_na(., 0)),
+         avg_importance = (imp_lr + imp_rf + imp_xgb) / 3) %>%
+  arrange(desc(avg_importance))
+
+importance_comparison %>%
+  knitr::kable(digits = 3,
+               caption = "Normalised feature importance — Lasso partition, all three methods")
+
+importance_comparison %>%
+  pivot_longer(c(imp_lr, imp_rf, imp_xgb),
+               names_to = "method", values_to = "importance") %>%
+ mutate(
+  method = case_when(
+    method == "imp_lr"  ~ "Logistic Regression",
+    method == "imp_rf"  ~ "Random Forest",
+    method == "imp_xgb" ~ "XGBoost"
+  )
+) %>%
+  ggplot(aes(x = method, y = feature, fill = importance)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient(low = "white", high = "steelblue") +
+  theme_minimal() +
+  labs(title = "Feature Importance Heatmap — Lasso partition",
+       subtitle = "Features dark across all three methods = robust predictors",
+       x = "", y = "", fill = "Normalised\nImportance")
+```
+
+This comparison have more consistency across models than the original feature importance tables, reason can be we have less features and those that are most important are more likely to be selected by all models. `diff_surface_win_rate` and hold and 1st serve related features are consistently important across all three methods, which reinforces their importance as predictors of match outcomes.
+
+
+# 12 SCENARIO 4
+
+## 12.1 Logistic regression heatmaps 
+
+```{r lr-heatmap}
+# Helper function to avoid repeating heatmap code
+plot_lr_heatmap <- function(data_train, data_val, f1, f2, 
+                             all_features, model_title) {
+  
+  # Train LR on these 2 features only
+  d_train <- prepare_data(data_train, c(f1, f2))
+  d_val   <- prepare_data(data_val,   c(f1, f2))
+  
+  set.seed(12)
+  cv_fit <- cv.glmnet(d_train$X, d_train$y,
+                      family = "binomial", alpha = 0, nfolds = 5)
+  fit    <- glmnet(d_train$X, d_train$y,
+                   family = "binomial", alpha = 0,
+                   lambda = cv_fit$lambda.min)
+  
+  # Prediction grid using 1-99 percentile to avoid extreme outliers
+  grid <- expand.grid(
+    x = seq(quantile(data_val[[f1]], 0.01, na.rm = TRUE),
+            quantile(data_val[[f1]], 0.99, na.rm = TRUE),
+            length.out = 120),
+    y = seq(quantile(data_val[[f2]], 0.01, na.rm = TRUE),
+            quantile(data_val[[f2]], 0.99, na.rm = TRUE),
+            length.out = 120)
+  ) %>% setNames(c(f1, f2))
+  
+  grid$pred_prob <- predict(fit, as.matrix(grid),
+                             type = "response")[, 1]
+  
+  # Metrics on validation
+  pred_prob  <- predict(fit, d_val$X, type = "response")[, 1]
+  pred_class <- factor(if_else(pred_prob > 0.5, "win", "loss"),
+                       levels = c("loss", "win"))
+  acc <- mean(pred_class == data_val$did_win)
+  
+  # Plot
+  p <- ggplot() +
+    geom_tile(data = grid,
+              aes(x = .data[[f1]], y = .data[[f2]], fill = pred_prob),
+              alpha = 0.85) +
+    geom_point(data  = data_val %>% sample_n(600),
+               aes(x = .data[[f1]], y = .data[[f2]],
+                   color = did_win, shape = did_win),
+               size = 1.2, alpha = 0.6) +
+    geom_contour(data   = grid,
+                 aes(x  = .data[[f1]], y = .data[[f2]], z = pred_prob),
+                 breaks = 0.5, color = "black", linewidth = 1.2) +
+    scale_fill_gradient2(low = "tomato", mid = "white", high = "steelblue",
+                         midpoint = 0.5, name = "P(win)") +
+    scale_color_manual(values = c("win" = "navy", "loss" = "red3")) +
+    scale_shape_manual(values = c("win" = 17, "loss" = 16)) +
+    theme_minimal() +
+    labs(title    = model_title,
+         subtitle = paste0("Black line = 0.5 boundary | Val accuracy = ",
+                           round(acc * 100, 1), "%"),
+         x = f1, y = f2,
+         color = "Outcome", shape = "Outcome")
+  
+  list(plot = p, accuracy = acc, model = fit)
+}
+
+# ── Heatmap 1: serve-style features (original) ───────────────────────────────
+h1 <- plot_lr_heatmap(
+  train_data, val_data,
+  f1 = "diff_hold_pct",
+  f2 = "diff_surface_win_rate",
+  all_features  = lasso_selected_features,
+  model_title   = "LR Heatmap 1 — Serve hold % × Surface win rate"
+)
+h1$plot
+
+# ── Heatmap 2: absolute ranks ─────────────────────────────────────────────────
+# Shows how the model separates players by raw ranking position
+# Interesting because it's non-linear — rank 1 vs 10 is very different
+# from rank 100 vs 110 even though diff is the same
+h2 <- plot_lr_heatmap(
+  train_data, val_data,
+  f1 = "player_rank",
+  f2 = "opponent_rank",
+  all_features  = lasso_selected_features,
+  model_title   = "LR Heatmap 2 — Player rank × Opponent rank"
+)
+h2$plot
+
+# ── Heatmap 3: rank diff × recent form ───────────────────────────────────────
+# Captures the interaction between quality (rank) and current momentum (form)
+h3 <- plot_lr_heatmap(
+  train_data, val_data,
+  f1 = "rank_diff",
+  f2 = "diff_form_last5",
+  all_features  = lasso_selected_features,
+  model_title   = "LR Heatmap 3 — Rank difference × Recent form difference"
+)
+h3$plot
+
+# ── Accuracy comparison across heatmap models ─────────────────────────────────
+tibble(
+  model    = c("Heatmap 1: hold% × surface_wr",
+               "Heatmap 2: player_rank × opponent_rank",
+               "Heatmap 3: rank_diff × form_last5"),
+  accuracy = c(h1$accuracy, h2$accuracy, h3$accuracy)
+) %>%
+  knitr::kable(digits = 4,
+               caption = "2-feature LR heatmap models — validation accuracy")
+
+#----------------------------------------------------------------
+
+```
+
+We tried to show how different pairs of features interact in a logistic regression model by plotting the predicted probabilities as a heatmap. All of these have weak results similar to naive baseline, which is expected since we are only using 2 features. 
+
+The first heatmap shows how the combination of hold percentage difference and surface win rate difference creates regions of higher and lower predicted probabilities, which makes sense given that both features are important for match outcomes. The second heatmap shows how player rank and opponent rank interact in a non-linear way, with the best predictions for matches where one player is much higher ranked than the other.
+
+## 12.2 Tree diagrams
+
+```{r lr-heatmap2}
+
+
+# ── Tree diagram: shallow tree trained on training data ───────────────────────
+# Depth 3 = 7 internal nodes, 8 leaves = ~15 parameters
+# Depth 4 = 15 internal nodes, 16 leaves = ~31 parameters
+# small trees are more interpretable 
+
+dt_d3 <- rpart(
+  did_win ~ .,
+  data    = train_data %>%
+    select(all_of(lasso_selected_features), did_win),
+  method  = "class",
+  control = rpart.control(
+    maxdepth = 3,
+    minsplit = 50,
+    cp       = 0.001
+  )
+)
+
+dt_d4 <- rpart(
+  did_win ~ .,
+  data    = train_data %>%
+    select(all_of(lasso_selected_features), did_win),
+  method  = "class",
+  control = rpart.control(
+    maxdepth = 4,
+    minsplit = 50,
+    cp       = 0.001
+  )
+)
+
+rpart.plot(dt_d3, digits=3, type = 4, extra = 104, fallen.leaves = TRUE,
+           main = "Decision Tree depth=3 (trained on training data)")
+
+rpart.plot(dt_d4, digits=3, type = 4, extra = 104, fallen.leaves = TRUE,
+           main = "Decision Tree depth=4 (trained on training data)")
+
+leaf_scores <- function(model){
+
+df <- model$frame %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("node") %>%
+  dplyr::filter(var=="<leaf>")
+
+p_win <- df$yval2[,5]
+
+df$score <- round(log(p_win/(1-p_win)),3)
+df$p_win <- round(p_win,3)
+
+df[,c("node","p_win","score")]
+}
+
+leaf_scores(dt_d3)
+leaf_scores(dt_d4)
+
+plot_tree_with_score <- function(model, title_text = "Decision Tree") {
+  
+  # probabilities for leaf nodes
+  leaf_rows <- model$frame$var == "<leaf>"
+  p_win <- model$frame$yval2[leaf_rows, 5]
+  
+  # avoid Inf if p=0 or 1
+  p_win <- pmin(pmax(p_win, 0.001), 0.999)
+  
+  # log-odds score
+  score <- round(log(p_win / (1 - p_win)), 2)
+  
+  # custom labels for leaves
+  leaf_labels <- paste0(
+    "P(win)=", round(p_win, 2),
+    "\nscore=", ifelse(score >= 0, "+", ""), score
+  )
+  
+  # full labels vector
+  labels <- rep("", nrow(model$frame))
+  
+  # internal node labels stay automatic
+  labels[!leaf_rows] <- rownames(model$frame)[!leaf_rows]
+  
+  # leaf labels replaced
+  labels[leaf_rows] <- leaf_labels
+  
+  rpart.plot(
+    model,
+    type = 4,
+    extra = 0,
+    under = TRUE,
+    fallen.leaves = TRUE,
+    digits = 3,
+    box.palette = "GnBu",
+    branch.lty = 1,
+    shadow.col = "gray",
+    nn = FALSE,
+    main = title_text,
+    node.fun = function(x, labs, digits, varlen) labels
+  )
+}
+
+plot_tree_with_score(dt_d3, "Decision Tree depth=3 with Leaf Scores")
+plot_tree_with_score(dt_d4, "Decision Tree depth=4 with Leaf Scores")
+
+
+# ── Compare all models on validation set ─────────────────────────────────────
+# Use h1$model (top 2 features LR) for fair comparison
+top2_features <- c("diff_hold_pct", "diff_surface_win_rate")
+
+val_2f_clean <- val_data %>%
+  select(all_of(top2_features), did_win) %>%
+  drop_na()
+
+pred_prob_lr2f <- predict(h1$model,
+                           val_2f_clean %>%
+                             select(all_of(top2_features)) %>%
+                             mutate(across(everything(), as.numeric)) %>%
+                             as.matrix(),
+                           type = "response")[, 1]
+
+pred_class_lr2f <- factor(if_else(pred_prob_lr2f > 0.5, "win", "loss"),
+                           levels = c("loss", "win"))
+
+pred_class_d3 <- predict(dt_d3,
+  val_data %>% select(all_of(lasso_selected_features)),
+  type = "class")
+pred_prob_d3  <- predict(dt_d3,
+  val_data %>% select(all_of(lasso_selected_features)),
+  type = "prob")[, "win"]
+
+pred_class_d4 <- predict(dt_d4,
+  val_data %>% select(all_of(lasso_selected_features)),
+  type = "class")
+pred_prob_d4  <- predict(dt_d4,
+  val_data %>% select(all_of(lasso_selected_features)),
+  type = "prob")[, "win"]
+
+scenario4_metrics <- bind_rows(
+  eval_metrics(pred_class_lr2f,  pred_prob_lr2f,
+               val_2f_clean$did_win, "LR — top 2 features (heatmap model)"),
+  eval_metrics(pred_class_d3,    pred_prob_d3,
+               val_data$did_win, "Decision Tree depth=3"),
+  eval_metrics(pred_class_d4,    pred_prob_d4,
+               val_data$did_win, "Decision Tree depth=4"),
+  # Compare against full models from Scenario 1
+  eval_metrics(pred_class_lr_lasso,  pred_prob_lr_lasso,
+               val_data$did_win, "LR — full lasso (reference)"),
+  eval_metrics(pred_class_xgb_lasso, pred_prob_xgb_lasso,
+               val_data$did_win, "XGB — full lasso (reference)")
+)
+
+scenario4_metrics %>%
+  knitr::kable(digits = 4,
+               caption = "Scenario 4 — Visual models vs full models")
+
+```
+
+We trained shallow decision trees (depth 3 and 4) on the training data using lasso-selected features to produce interpretable classification rules. Each internal node shows the splitting condition, the majority class at that point, and the class distribution of training samples reaching it. Each leaf shows the predicted win probability and its log-odds equivalent — a log-odds of +1.0 means the model is strongly predicting a win, while values near 0 indicate uncertainty.
+This visualization serves as an interpretable proxy for the more complex models. While a depth-3 tree uses only 7 splits to classify all matches, XGBoost uses 300+ sequential trees each correcting the errors of previous ones. The shallow tree captures the most dominant patterns.
+
+Also there is a comparison of the metrics of these interpretable models against the full lasso-based models. The 2-feature LR heatmap model has much lower performance than the full lasso model, which is expected since it only uses 2 features. The decision trees also have lower performance than the full lasso model, but they provide interpretable rules that can be easily understood and applied, which may be valuable in certain contexts despite the drop in accuracy.
+
+
+## 12.3 Clustered heatmap of match data with model predictions
+
+```{r scenario4-data-heatmap, fig.width=14, fig.height=10}
+set.seed(12)
+n_sample   <- 300
+sample_idx <- sample(nrow(val_data), n_sample)
+
+hm_features <- lasso_selected_features
+
+# ── Matrix + cleaning ─────────────────────────────────────────────────────────
+hm_mat <- val_data[sample_idx, ] %>%
+  select(all_of(hm_features)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  as.matrix()
+
+# Replace NA with column mean (or zero if all NA) to allow scaling and clustering
+hm_mat <- apply(hm_mat, 2, function(x) {
+  x[is.na(x)] <- mean(x, na.rm = TRUE)
+  x
+})
+
+# Remove any features that have zero variance after imputation, as they don't contribute to clustering
+zero_var_cols <- apply(hm_mat, 2, function(x) var(x, na.rm = TRUE) == 0)
+if (any(zero_var_cols)) {
+  cat("Removed zero-variance features:", 
+      paste(names(which(zero_var_cols)), collapse = ", "), "\n")
+  hm_mat <- hm_mat[, !zero_var_cols]
+}
+
+hm_scaled <- scale(hm_mat)
+
+# Replace any remaining non-finite values (e.g., from scaling) with zero to avoid issues in pheatmap
+hm_scaled[!is.finite(hm_scaled)] <- 0
+
+rownames(hm_scaled) <- paste0("m", seq_len(n_sample))
+
+# ── Row annotations ───────────────────────────────────────────────────────────
+pred_xgb_sample <- factor(
+  if_else(pred_prob_xgb_B[sample_idx] > 0.5, "win", "loss"),
+  levels = c("loss", "win"))
+
+pred_lr_sample <- factor(
+  if_else(pred_prob_lr_lasso[sample_idx] > 0.5, "win", "loss"),
+  levels = c("loss", "win"))
+
+pred_rf_sample <- factor(
+  if_else(pred_prob_rf_B[sample_idx] > 0.5, "win", "loss"),
+  levels = c("loss", "win"))
+
+ann_row <- data.frame(
+  Actual  = val_data$did_win[sample_idx],
+  XGB     = ifelse(pred_xgb_sample == val_data$did_win[sample_idx],
+                   "Correct", "Wrong"),
+  RF      = ifelse(pred_rf_sample  == val_data$did_win[sample_idx],
+                   "Correct", "Wrong"),
+  LR      = ifelse(pred_lr_sample  == val_data$did_win[sample_idx],
+                   "Correct", "Wrong"),
+  row.names = rownames(hm_scaled)
+)
+
+ann_colors <- list(
+  Actual  = c("win" = "steelblue", "loss" = "tomato"),
+  XGB     = c("Correct" = "grey80", "Wrong" = "red3"),
+  LR      = c("Correct" = "grey80", "Wrong" = "red3"),
+  RF     = c("Correct" = "grey80", "Wrong" = "red3")
+)
+
+# ── Plot ──────────────────────────────────────────────────────────────────────
+pheatmap(
+  hm_scaled,
+  clustering_method        = "ward.D2",
+  clustering_distance_rows = "euclidean",
+  clustering_distance_cols = "euclidean",
+  scale                    = "none",
+  color                    = colorRampPalette(c("tomato", "white", "steelblue"))(100),
+  annotation_row           = ann_row,
+  annotation_colors        = ann_colors,
+  show_rownames            = FALSE,
+  fontsize_col             = 9,
+  angle_col                = 45,
+  main                     = "Clustered heatmap of match data with model predictions",
+  border_color             = NA,
+  treeheight_row           = 50,
+  treeheight_col           = 40
+)
+```
+The clustered heatmap reveals that matches naturally separate into two groups corresponding to wins and losses based on feature values alone, validating that the engineered features carry genuine discriminative signal. Model errors concentrate in the transition zone between clusters — matches where feature values give conflicting signals — confirming that prediction uncertainty is driven by genuine match ambiguity rather than model failure. All three models agree on the clear cases; disagreements occur only in the uncertain middle region.
+
+# 13 Tuning
+
+## 13.1 Manual feature selection comparison
+
+Our models have been trained on different feature sets but there could be high correlation between features or high multicollinearity, which is no problem for tree-based models but can affect logistic regression. We can try to select a subset of features based on domain knowledge and see how it performs compared to the full feature set and the lasso-selected features.
+
+```{r clear-features}
+# ── Final features (manual domain-driven selection) ──────────────────────────
+partition_manual <- feature_lists$final
+
+# ── 1. Logistic Regression on final_features ─────────────────────────────────
+# Same parameters as all other LR models for fair comparison
+d_train_final <- prepare_data(train_data, partition_manual)
+d_val_final   <- prepare_data(val_data,   partition_manual)
+
+set.seed(12)
+cv_lr_final <- cv.glmnet(
+  d_train_final$X, d_train_final$y,
+  family       = "binomial",
+  alpha        = 0,            # ridge — same as all other LR models
+  nfolds       = 5,
+  type.measure = "class"
+)
+
+lr_final <- glmnet(
+  d_train_final$X, d_train_final$y,
+  family = "binomial",
+  alpha  = 0,
+  lambda = cv_lr_final$lambda.min
+)
+
+pred_prob_lr_final  <- predict(lr_final, d_val_final$X,
+                                type = "response")[, 1]
+pred_class_lr_final <- factor(if_else(pred_prob_lr_final > 0.5, "win", "loss"),
+                               levels = c("loss", "win"))
+
+metrics_lr_final <- eval_metrics(pred_class_lr_final, pred_prob_lr_final,
+                                  val_data$did_win, "LR — final features")
+
+# Coefficient plot
+coef(lr_final) %>%
+  as.matrix() %>% as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  rename(coefficient = s0) %>%
+  filter(feature != "(Intercept)") %>%
+  mutate(feature    = fct_reorder(feature, abs(coefficient)),
+         direction  = if_else(coefficient > 0, "Positive", "Negative")) %>%
+  ggplot(aes(x = feature, y = coefficient, fill = direction)) +
+  geom_col() + coord_flip() +
+  scale_fill_manual(values = c("Positive" = "steelblue",
+                                "Negative" = "tomato")) +
+  theme_minimal() +
+  labs(title = "LR Coefficients — final features",
+       x = "", y = "Coefficient (ridge)", fill = "Direction")
+```
+
+Plot to see which features are most influential in the final logistic regression model. The same our well-known features like `diff_surface_win_rate`, `diff_hold_pct`, and `diff_1st_serve_win_pct` are among the most important, which is consistent with previous models. Continent like features are also present at the top of the list, which suggests that there may be some geographical patterns in player performance or match outcomes.
+
+```{r compare LR results}
+lr_metrics <- bind_rows(
+  eval_metrics(pred_class_lr_final, pred_prob_lr_final,
+               val_data$did_win, "LR — final features (33)"),
+  eval_metrics(pred_class_lr_lasso,  pred_prob_lr_lasso,
+               val_data$did_win, "LR — lasso features (13)"),
+  # lr b
+  eval_metrics(pred_class_lr_B, pred_prob_lr_B,
+               val_data$did_win, "LR — scenario B (61)")
+  
+)
+
+lr_metrics %>%
+  knitr::kable(digits = 4,
+               caption = "Scenario 4 — Visual models vs full Scenario 1 models")
+```
+
+All metrics are similar and despite lasso having worst number we choose this model for tuning, because it has just 13 features so it can be easily interpreted and used for insights.
+
+## 13.2 Logistic regression tuning
+
+Preparation of data for tuning logistic regression with lasso-selected features and XGBoost with all features. We will tune the alpha parameter for logistic regression to find the optimal balance between ridge and lasso regularization, which can help improve model performance by controlling for multicollinearity and feature selection.
+
+``` {r prepare-xgb-data-all-features}
+X_train_all_mat <- train_data %>%
+  select(all_of(partition_B)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  as.matrix()
+
+X_val_all_mat <- val_data %>%
+  select(all_of(partition_B)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  as.matrix()
+
+dtrain_all <- xgb.DMatrix(data  = X_train_all_mat, label = y_train_num)
+dval_all   <- xgb.DMatrix(data  = X_val_all_mat,   label = y_val_num)
+
+d_train_lasso_tune <- prepare_data(train_data, lasso_selected_features)
+d_val_lasso_tune   <- prepare_data(val_data,   lasso_selected_features)
+```
+
+### 13.2.1 Tuning alpha for lasso features
+
+```{r tuning-lr-lasso}
+# ── Run alpha tuning on lasso-selected features ───────────────────────────────
+
+
+lr_alpha_tuning_lasso <- map_dfr(seq(0, 1, by = 0.1), function(a) {
+  set.seed(12)
+  cv_fit <- cv.glmnet(d_train_lasso_tune$X, d_train_lasso_tune$y,
+                      family = "binomial", alpha = a, nfolds = 5)
+  fit    <- glmnet(d_train_lasso_tune$X, d_train_lasso_tune$y,
+                   family = "binomial", alpha = a,
+                   lambda = cv_fit$lambda.min)
+  pred_prob  <- predict(fit, d_val_lasso_tune$X, type = "response")[, 1]
+  pred_class <- factor(if_else(pred_prob > 0.5, "win", "loss"),
+                       levels = c("loss", "win"))
+  tibble(alpha    = a,
+         lambda   = cv_fit$lambda.min,
+         accuracy = mean(pred_class == val_data$did_win),
+         auc      = as.numeric(auc(roc(
+           as.numeric(val_data$did_win == "win"),
+           pred_prob, quiet = TRUE))))
+})
+
+best_lr_lasso <- lr_alpha_tuning_lasso %>%
+  slice_max(auc, n = 1, with_ties = FALSE)
+
+cat("Best alpha:", best_lr_lasso$alpha,
+    "| AUC:", round(best_lr_lasso$auc, 4), "\n")
+
+# Train final best model
+set.seed(12)
+cv_lr_best_lasso <- cv.glmnet(d_train_lasso_tune$X, d_train_lasso_tune$y,
+                               family = "binomial",
+                               alpha  = best_lr_lasso$alpha,
+                               nfolds = 5)
+lr_best_lasso <- glmnet(d_train_lasso_tune$X, d_train_lasso_tune$y,
+                        family = "binomial",
+                        alpha  = best_lr_lasso$alpha,
+                        lambda = cv_lr_best_lasso$lambda.min)
+
+pred_prob_lr_best_lasso  <- predict(lr_best_lasso, d_val_lasso_tune$X,
+                                     type = "response")[, 1]
+pred_class_lr_best_lasso <- factor(
+  if_else(pred_prob_lr_best_lasso > 0.5, "win", "loss"),
+  levels = c("loss", "win"))
+
+# ── 1. AUC across alpha values ────────────────────────────────────────────────
+lr_alpha_tuning_lasso %>%
+  ggplot(aes(x = alpha)) +
+  geom_line(aes(y = auc),      color = "steelblue",  linewidth = 1) +
+  geom_line(aes(y = accuracy), color = "forestgreen", linewidth = 1,
+            linetype = "dashed") +
+  geom_point(aes(y = auc),      color = "steelblue",  size = 3) +
+  geom_point(aes(y = accuracy), color = "forestgreen", size = 3) +
+  geom_vline(xintercept = best_lr_lasso$alpha,
+             linetype = "dashed", color = "red") +
+  annotate("text", x = best_lr_lasso$alpha + 0.03,
+           y = min(lr_alpha_tuning_lasso$auc) - 0.002,
+           label = paste0("best α=", best_lr_lasso$alpha),
+           color = "red", size = 3, hjust = 0) +
+  scale_y_continuous(
+    name     = "AUC (blue)",
+    sec.axis = sec_axis(~ ., name = "Accuracy (green)")
+  ) +
+  theme_minimal() +
+  labs(title    = "LR tuning — AUC and Accuracy across alpha (lasso features)",
+       subtitle = "alpha=0: pure ridge | alpha=1: pure lasso",
+       x = "Alpha")
+
+# ── 2. Features retained at each alpha ───────────────────────────────────────
+lambda_path_lasso <- map_dfr(seq(0, 1, by = 0.1), function(a) {
+  set.seed(12)
+  cv_fit    <- cv.glmnet(d_train_lasso_tune$X, d_train_lasso_tune$y,
+                          family = "binomial", alpha = a, nfolds = 5)
+  n_nonzero <- sum(coef(cv_fit, s = "lambda.min") != 0) - 1
+  tibble(alpha = a, lambda = cv_fit$lambda.min, n_features_kept = n_nonzero)
+})
+
+lambda_path_lasso %>%
+  ggplot(aes(x = alpha)) +
+  geom_col(aes(y = n_features_kept), fill = "steelblue", alpha = 0.7) +
+  geom_text(aes(y = n_features_kept + 0.2, label = n_features_kept),
+            size = 3.5) +
+  theme_minimal() +
+  labs(title    = "LR tuning — Features retained at each alpha (lasso features)",
+       subtitle = paste0("Starting from ", length(lasso_selected_features),
+                         " lasso-selected features"),
+       x = "Alpha", y = "Non-zero coefficients")
+
+# ── 3. Ridge vs best alpha coefficient comparison ─────────────────────────────
+set.seed(12)
+cv_ridge_lasso <- cv.glmnet(d_train_lasso_tune$X, d_train_lasso_tune$y,
+                              family = "binomial", alpha = 0, nfolds = 5)
+
+coef_ridge <- coef(cv_ridge_lasso, s = "lambda.min") %>%
+  as.matrix() %>% as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  setNames(c("feature", "ridge")) %>% 
+  filter(feature != "(Intercept)")
+
+coef_best <- coef(lr_best_lasso) %>%
+  as.matrix() %>% as.data.frame() %>%
+  rownames_to_column("feature") %>%
+  setNames(c("feature", "best")) %>%   
+  filter(feature != "(Intercept)")
+
+coef_comparison <- coef_ridge %>%
+  left_join(coef_best, by = "feature") %>%
+  mutate(zeroed_out = (best == 0 & ridge != 0),
+         changed    = abs(best - ridge)) %>%
+  arrange(desc(abs(ridge)))
+
+coef_comparison %>%
+  mutate(feature = fct_reorder(feature, abs(ridge))) %>%
+  pivot_longer(c(ridge, best),
+               names_to = "model", values_to = "coefficient") %>%
+  ggplot(aes(x = feature, y = coefficient, fill = model)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  scale_fill_manual(values = c("ridge" = "steelblue", "best" = "darkorange")) +
+  theme_minimal() +
+  labs(title    = "LR — Ridge vs best alpha (lasso features)",
+       subtitle = paste0("Best alpha=", best_lr_lasso$alpha,
+                         " | Missing orange bars = zeroed out"),
+       x = "", y = "Coefficient", fill = "Model")
+
+# ── 4. Full results table ─────────────────────────────────────────────────────
+lr_alpha_tuning_lasso %>%
+  mutate(
+    alpha        = round(alpha,    2),
+    lambda       = round(lambda,   5),
+    auc          = round(auc,      4),
+    accuracy     = round(accuracy, 4),
+    penalty_type = case_when(
+      alpha == 0 ~ "Pure Ridge",
+      alpha == 1 ~ "Pure Lasso",
+      TRUE       ~ "Elastic Net"
+    )
+  ) %>%
+  select(alpha, penalty_type, lambda, accuracy, auc) %>%
+  knitr::kable(caption = "LR alpha tuning — lasso features")
+``` 
+
+Alpha tuning on the lasso-selected features shows minimal sensitivity to the ridge-lasso tradeoff. AUC increases only 0.003 across the full range from pure ridge (0.7822) to pure lasso (0.7852), with the curve flattening almost completely after alpha=0.4. This is expected — lasso pre-selection already removed uninformative features, leaving a clean 13-feature set where additional regularization type matters very little. Pure lasso (alpha=1) achieves the highest AUC of 0.7852 and is selected as the final configuration, though any alpha above 0.4 would perform equivalently. The lambda values also decrease consistently as alpha increases, reflecting that higher L1 penalty requires less shrinkage magnitude to achieve the same regularization effect.
+
+### 13.2.2 Trashhold for LR
+``` {r tuning-lr-threshold}
+roc_lr <- roc(as.numeric(val_data$did_win == "win"),
+              pred_prob_lr_best_lasso, quiet = TRUE)
+
+# Youden's J — maximises sensitivity + specificity simultaneously
+best_thresh <- coords(roc_lr, "best",
+                      best.method = "youden",
+                      ret = c("threshold", "sensitivity",
+                              "specificity", "accuracy"))
+
+cat("Default threshold (0.5) accuracy:",
+    round(mean(pred_class_lr_best_lasso == val_data$did_win), 4), "\n")
+cat("Optimal threshold:", round(best_thresh$threshold, 3), "\n")
+cat("Optimal threshold accuracy:", round(best_thresh$accuracy, 4), "\n")
+
+# Apply optimal threshold
+pred_class_lr_tuned <- factor(
+  if_else(pred_prob_lr_best_lasso > best_thresh$threshold, "win", "loss"),
+  levels = c("loss", "win"))
+
+# Compare
+bind_rows(
+  eval_metrics(pred_class_lr_best_lasso, pred_prob_lr_best_lasso,
+               val_data$did_win, "LR — default threshold 0.500"),
+  eval_metrics(pred_class_lr_tuned,      pred_prob_lr_best_lasso,
+               val_data$did_win, paste0("LR — Youden threshold ",
+                                         round(best_thresh$threshold, 3)))
+) %>% knitr::kable(digits = 4, caption = "LR threshold comparison")
+```
+
+Threshold tuning via Youden's J statistic identified an optimal threshold of 0.501 — virtually identical to the default 0.5. Accuracy improves by only 0.0008 (0.7190 → 0.7198), confirming that the default threshold is already near-optimal for this balanced dataset. This is expected — with equal class proportions the decision boundary naturally falls at 0.5. The threshold is therefore kept at 0.5 for all final evaluations for simplicity and comparability across models.
+
+## 13.3 Random Forest tuning
+
+``` {r tuning-rf-convergence}
+# Train RF with 500 trees and plot OOB error convergence
+set.seed(12)
+rf_convergence_700 <- randomForest(
+  x          = train_data %>% select(all_of(partition_B)) %>%
+                 mutate(across(everything(), as.numeric)),
+  y          = train_data$did_win,
+  ntree      = 700,
+  mtry       = sqrt(length(partition_B)),
+  importance = FALSE
+)
+
+# OOB error per number of trees is stored in rf$err.rate
+tibble(
+  ntree     = 1:700,
+  oob_error = rf_convergence_700$err.rate[, "OOB"]
+) %>%
+  ggplot(aes(x = ntree, y = oob_error)) +
+  geom_line(color = "forestgreen", linewidth = 0.8) +
+  theme_minimal() +
+  labs(title = "RF — OOB error convergence to 700 trees",
+       x = "Number of trees", y = "OOB error rate")
+
+# Checkpoints including 600 and 700
+tibble(
+  ntree     = c(100, 200, 300, 400, 500, 600, 700),
+  oob_error = rf_convergence_700$err.rate[c(100,200,300,400,500,600,700), "OOB"]
+) %>%
+  mutate(
+    oob_error   = round(oob_error, 4),
+    improvement = round(c(NA, diff(oob_error)), 4)
+  ) %>%
+  knitr::kable(caption = "OOB error convergence — improvement per 100 trees")
+```
+
+Grid search tuning is really slow for RF, so we first check the OOB error convergence to find a good number of trees. The OOB error decreases rapidly in the first 200 trees and then starts to plateau. By 600 trees, the OOB error is very close to its minimum, with only negligible improvement beyond that point. Therefore, we choose 600 trees for tuning to balance performance and computational efficiency.
+
+
+``` {r tuning-rf}
+# ── RF tuning on all features ─────────────────────────────────────────────────
+rf_tuning <- map_dfr(c(20, 25, 30, 35, 50, 55, 60), function(m) {
+  set.seed(12)
+  rf_tune <- randomForest(
+    x     = train_data %>% select(all_of(partition_B)) %>%
+              mutate(across(everything(), as.numeric)),
+    y     = train_data$did_win,
+    ntree = 600,       # fixed — stable enough
+    mtry  = m,
+    importance = FALSE
+  )
+  pred_prob  <- predict(rf_tune,
+    val_data %>% select(all_of(partition_B)) %>%
+      mutate(across(everything(), as.numeric)),
+    type = "prob")[, "win"]
+  pred_class <- factor(if_else(pred_prob > 0.5, "win", "loss"),
+                       levels = c("loss", "win"))
+  tibble(mtry = m,
+         accuracy = mean(pred_class == val_data$did_win),
+         auc = as.numeric(auc(roc(
+           as.numeric(val_data$did_win == "win"),
+           pred_prob, quiet = TRUE))))
+})
+
+best_rf_all <- rf_tuning %>% slice_max(auc, n = 1)
+cat("Best RF all features — mtry:", best_rf_all$mtry,
+    "| AUC:", round(best_rf_all$auc, 4), "\n")
+
+set.seed(12)
+rf_best_all <- randomForest(
+  x          = train_data %>% select(all_of(partition_B)) %>%
+                 mutate(across(everything(), as.numeric)),
+  y          = train_data$did_win,
+  ntree      = 600,
+  mtry       = best_rf_all$mtry,
+  importance = TRUE
+)
+
+rf_tuning %>%
+  ggplot(aes(x = mtry, y = auc)) +
+  geom_line(color = "forestgreen", linewidth = 1) +
+  geom_point(size = 3, color = "forestgreen") +
+  geom_vline(xintercept = floor(sqrt(61)),
+             linetype = "dashed", color = "grey40") +
+  annotate("text", x = floor(sqrt(61)) + 0.3,
+           y = min(rf_tuning$auc),
+           label = "default sqrt(p)", color = "grey40", size = 3) +
+  theme_minimal() +
+  labs(title = "RF tuning — AUC across mtry values",
+       subtitle = "Dashed = default sqrt(61) ≈ 7",
+       x = "mtry", y = "Validation AUC")
+```
+
+We tuned mtry as it has the strongest single impact on Random Forest performance. The plot reveals two distinct regions: a sharp performance jump between the default sqrt(61) ≈ 7 and approximately mtry=35, followed by a flat plateau from 35 to 61 where AUC oscillates between 0.831 and 0.832 with no meaningful trend.
+The key finding is that the default mtry=7 substantially underperforms. This confirms that for this dataset, giving trees access to more features per split is beneficial, likely because most engineered features carry independent signal rather than redundant information.
+
+Normally we would take 35 or 40 ( something between 35 and 50, the first point where performance stabilizes — rather than the nominal maximum, since higher values offer no benefit while increasing computational cost per tree) but we would need to train it again, we make this model in shiny app as a default with mtry 42
+
+## 13.4 XGBoost tuning
+
+```{r tuning-xgb}
+# ── XGBoost tuning on all features ───────────────────────────────────────────
+xgb_grid <- expand.grid(
+  eta              = c( 0.05, 0.1),
+  max_depth        = c( 7, 10, 13,  15, 19),
+  colsample_bytree = c(0.6, 0.8, 1.0),
+  subsample = c(0.6, 0.8, 1.0),
+  min_child_weight = c(5, 10, 20, 50)
+)
+
+
+xgb_tuning_all <- map_dfr(1:nrow(xgb_grid), function(i) {
+  params_tune <- list(
+    objective        = "binary:logistic",
+    eval_metric      = "logloss",
+    eta              = xgb_grid$eta[i],
+    max_depth        = xgb_grid$max_depth[i],
+    min_child_weight = xgb_grid$min_child_weight[i],
+    subsample        = xgb_grid$subsample[i],
+    colsample_bytree = xgb_grid$colsample_bytree[i]
+  )
+  set.seed(12)
+  xgb_tune <- xgb.train(
+    params = params_tune, data = dtrain_all,
+    nrounds = 1000, watchlist = list(val = dval_all),
+    early_stopping_rounds = 30, verbose = 0
+  )
+  pred_prob  <- predict(xgb_tune, dval_all)
+  pred_class <- factor(if_else(pred_prob > 0.5, "win", "loss"),
+                       levels = c("loss", "win"))
+  tibble(eta = xgb_grid$eta[i],
+         max_depth = xgb_grid$max_depth[i],
+         best_nrounds = ifelse(is.null(xgb_tune$best_iteration), 
+                               1000,               
+                               xgb_tune$best_iteration),
+         colsample_bytree = xgb_grid$colsample_bytree[i],
+         subsample = xgb_grid$subsample[i],
+         min_child_weight = xgb_grid$min_child_weight[i],
+         accuracy = mean(pred_class == val_data$did_win),
+         auc = as.numeric(auc(roc(
+           as.numeric(val_data$did_win == "win"),
+           pred_prob, quiet = TRUE))))
+})
+
+best_xgb_all <- xgb_tuning_all %>%
+  slice_max(auc, n = 1, with_ties = FALSE)
+set.seed(12)
+xgb_best_all <- xgb.train(
+  params = list(
+    objective        = "binary:logistic",
+    eval_metric      = "logloss",
+    eta              = best_xgb_all$eta[[1]],
+    max_depth        = best_xgb_all$max_depth[[1]],
+    subsample        = best_xgb_all$subsample[[1]],
+    colsample_bytree = best_xgb_all$colsample_bytree[[1]],
+    min_child_weight = best_xgb_all$min_child_weight[[1]]
+  ),
+  data = dtrain_all,
+  nrounds = best_xgb_all$best_nrounds[[1]],
+  watchlist = list(val = dval_all),
+  early_stopping_rounds = 30,
+  verbose = 0
+)
+pred_prob_xgb_best_all  <- predict(xgb_best_all, dval_all)
+pred_class_xgb_best_all <- factor(
+  if_else(pred_prob_xgb_best_all > 0.5, "win", "loss"),
+  levels = c("loss", "win"))
+
+xgb_tuning_all %>%
+  arrange(desc(auc)) %>%
+  slice_head(n = 10) %>%
+  knitr::kable(digits = 4,
+               caption = "XGB — Top 10 parameter combinations by AUC")
+
+# Effect of each parameter individually
+xgb_tuning_all %>%
+  pivot_longer(c(eta, max_depth, colsample_bytree, subsample, min_child_weight),
+               names_to = "parameter", values_to = "value") %>%
+  ggplot(aes(x = factor(value), y = auc)) +
+  geom_boxplot(fill = "darkorange", alpha = 0.6) +
+  geom_jitter(width = 0.1, alpha = 0.3, size = 1) +
+  facet_wrap(~ parameter, scales = "free_x") +
+  theme_minimal() +
+  labs(title = "XGBoost — Effect of each hyperparameter on AUC",
+       x = "Parameter value", y = "Validation AUC")
+
+``` 
+
+XGBoost tuning covered five hyperparameters across a grid of 360 combinations. The boxplot reveals that eta has the strongest individual effect — eta=0.05 consistently outperforms eta=0.1. This confirms that slower learning with more rounds is beneficial for this dataset. subsample=1.0 shows a slight advantage over lower values, suggesting that using all training rows per tree is preferable here — possibly because the dataset is large enough that row subsampling removes useful signal rather than reducing overfitting. colsample_bytree and max_depth show minimal effect across their tested ranges, and min_child_weight similarly has little impact, consistent with our earlier finding that leaf size constraints matter little at this dataset scale.
+
+The top configuration is eta=0.05, max_depth=19, colsample_bytree=1.0, subsample=0.8, min_child_weight=20, achieving AUC=0.854.
+
+The AUC improvement over the default parameters (0.849 → 0.854) is modest but consistent across the top configurations, confirming genuine improvement rather than overfitting to the validation set.
+
+## 13.5 Final summary table
+
+``` {r final-summary-table}
+# ── Final summary table ───────────────────────────────────────────────────────
+pred_prob_rf_best_all  <- predict(rf_best_all,
+  val_data %>% select(all_of(partition_B)) %>%
+    mutate(across(everything(), as.numeric)),
+  type = "prob")[, "win"]
+pred_class_rf_best_all <- factor(
+  if_else(pred_prob_rf_best_all > 0.5, "win", "loss"),
+  levels = c("loss", "win"))
+
+bind_rows(
+  eval_metrics(pred_class_lr_lasso,      pred_prob_lr_lasso,
+               val_data$did_win, "LR  — lasso features, default"),
+  eval_metrics(pred_class_rf_B,      pred_prob_rf_B,
+               val_data$did_win, "RF  — all features, default"),
+  eval_metrics(pred_class_xgb_B,     pred_prob_xgb_B,
+               val_data$did_win, "XGB — all features, default"),
+  eval_metrics(pred_class_lr_best_lasso,   pred_prob_lr_best_lasso,
+               val_data$did_win, "LR  — lasso features, tuned"),
+  eval_metrics(pred_class_rf_best_all,   pred_prob_rf_best_all,
+               val_data$did_win, "RF  — all features, tuned"),
+  eval_metrics(pred_class_xgb_best_all,  pred_prob_xgb_best_all,
+               val_data$did_win, "XGB — all features, tuned")
+) %>%
+  knitr::kable(digits = 4,
+               caption = "Tuning summary — lasso features vs all features")
+```
+
+Tuning improved all three models consistently as we can see from the table. LR gained 0.006 AUC (0.779 → 0.785) through alpha tuning on lasso features. RF improved by 0.018 AUC (0.813 → 0.831) primarily through increasing mtry from the default sqrt(61)≈7 to 40. XGBoost showed the largest gain of 0.008 AUC (0.847 → 0.854) through grid search over eta, depth, and subsampling parameters.
+
+XGBoost remains the strongest model after tuning (AUC=0.854, accuracy=76.2%), followed by RF (AUC=0.831) and LR (AUC=0.785). The gap between LR and the tree methods confirms that non-linear feature interactions exist in the data that logistic regression cannot capture regardless of regularization tuning. All three models substantially outperform the rank heuristic baseline, validating that engineered form and serve features add genuine predictive value.
+
+------------------------------------------------------------------------
+
+# 14. Final Evaluation on Test Set
+
+We evaluate only the best-performing model from each family on the
+held-out test set. This is done **once** at the very end — the test set
+was never used for model selection or parameter tuning, so these results
+represent an unbiased estimate of real-world performance.
+
+```{r test-evaluation}
+# Prepare test matrices
+d_test_lasso <- prepare_data(test_data, lasso_selected_features)
+
+X_test_B_rf <- test_data %>%
+  select(all_of(partition_B)) %>%
+  mutate(across(everything(), as.numeric))
+
+X_test_B_xgb <- test_data %>%
+  select(all_of(partition_B)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  as.matrix()
+
+dtest_B <- xgb.DMatrix(data  = X_test_B_xgb,
+                        label = as.integer(test_data$did_win == "win"))
+
+
+# Predictions
+test_prob_lr  <- predict(lr_best_lasso,  d_test_lasso$X, type = "response")[, 1]
+test_prob_rf  <- predict(rf_best_all,  X_test_B_rf, type = "prob")[, "win"]
+test_prob_xgb <- predict(xgb_best_all, dtest_B)
+
+test_class_lr  <- factor(if_else(test_prob_lr  > 0.5, "win", "loss"),
+                          levels = c("loss", "win"))
+test_class_rf  <- factor(if_else(test_prob_rf  > 0.5, "win", "loss"),
+                          levels = c("loss", "win"))
+test_class_xgb <- factor(if_else(test_prob_xgb > 0.5, "win", "loss"),
+                          levels = c("loss", "win"))
+
+test_metrics <- bind_rows(
+  eval_metrics(test_class_lr,  test_prob_lr,  test_data$did_win, "LR  — Partition B"),
+  eval_metrics(test_class_rf,  test_prob_rf,  test_data$did_win, "RF  — Partition B"),
+  eval_metrics(test_class_xgb, test_prob_xgb, test_data$did_win, "XGB — Partition B")
+) %>%
+  mutate(across(where(is.numeric), ~ round(., 4)))
+
+test_metrics %>%
+  knitr::kable(caption = "TEST SET performance — final unbiased evaluation")
+```
+All three models generalize well to the unseen test set (2024 data), with performance closely matching validation results — confirming no overfitting to the validation set during tuning.
+
+XGBoost achieves the strongest result with AUC=0.846 and accuracy=76.3%, followed by RF (AUC=0.829, accuracy=75.1%) and LR (AUC=0.788, accuracy=71.0%). The ranking of methods is consistent with validation, and the AUC drop from validation to test is minimal for all three models (XGB: 0.854→0.846, RF: 0.831→0.829, LR: 0.785→0.788 — LR actually improved slightly).
+
+All models substantially outperform the rank heuristic baseline (~63%). The 5-point AUC gap between LR and XGBoost on the test set confirms that non-linear interactions captured by tree ensembles are real and generalizable, not artifacts of the validation tuning process.
+
+
+# 15. Saving Models, Metrics, and Feature Importance
+
+
+```{r save-models-and-data}
+
+dir.create("models", recursive = TRUE, showWarnings = FALSE)
+
+timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
+
+# ── Best models used for test evaluation ──────────────────────────────────────
+saveRDS(lr_best_lasso,           "models/lr_best.rds")
+saveRDS(rf_best_all,             "models/rf_best.rds")
+saveRDS(xgb_best_all,            "models/xgb_best.rds")
+saveRDS(lasso_selected_features, "models/lasso_features.rds")
+
+# ── Metrics ───────────────────────────────────────────────────────────────────
+write_csv(test_metrics,
+          paste0("models/test_metrics_", timestamp, ".csv"))
+write_csv(all_metrics,
+          paste0("models/val_metrics_", timestamp, ".csv"))
+
+# ── Feature importance ────────────────────────────────────────────────────────
+write_csv(importance_comparison, "models/importance_comparison.csv")
+
+cat("Saved: lr_best | rf_best | xgb_best\n")
+cat("Test metrics: models/test_metrics_", timestamp, ".csv\n", sep = "")
+```
+# 16. Final Plots
+
+``` {r final-plots}
+plot_cm <- function(pred_class, actual, title) {
+  cm <- confusionMatrix(pred_class, actual, positive = "win")$table %>%
+    as.data.frame() %>%
+    mutate(
+      correct = (Prediction == Reference),
+      label   = paste0(Freq, "\n(", round(Freq/sum(Freq)*100, 1), "%)")
+    )
+  
+  ggplot(cm, aes(x = Reference, y = Prediction, fill = correct)) +
+    geom_tile(color = "white", linewidth = 1.5) +
+    geom_text(aes(label = label), size = 4, fontface = "bold") +
+    scale_fill_manual(values = c("TRUE" = "green3",
+                                  "FALSE" = "tomato")) +
+    theme_minimal() +
+    theme(legend.position = "none") +
+    labs(title = title, x = "Actual", y = "Predicted")
+}
+
+p_cm_lr  <- plot_cm(test_class_lr,  test_data$did_win, "LR")
+p_cm_rf  <- plot_cm(test_class_rf,  test_data$did_win, "RF")
+p_cm_xgb <- plot_cm(test_class_xgb, test_data$did_win, "XGB")
+
+(p_cm_lr | p_cm_rf | p_cm_xgb) +
+  plot_annotation(
+    title    = "Confusion Matrices — Test Set",
+    subtitle = "Blue = correct | Red = incorrect"
+  )
+
+# ── 2. ROC curves on test set ─────────────────────────────────────────────────
+roc_lr_test  <- roc(as.numeric(test_data$did_win == "win"),
+                    test_prob_lr,  quiet = TRUE)
+roc_rf_test  <- roc(as.numeric(test_data$did_win == "win"),
+                    test_prob_rf,  quiet = TRUE)
+roc_xgb_test <- roc(as.numeric(test_data$did_win == "win"),
+                    test_prob_xgb, quiet = TRUE)
+
+plot(roc_lr_test,  col = "steelblue",   lwd = 2,
+     main = "ROC Curves — Test Set (2024)")
+plot(roc_rf_test,  col = "forestgreen", lwd = 2, add = TRUE)
+plot(roc_xgb_test, col = "darkorange",  lwd = 2, add = TRUE)
+abline(a = 0, b = 1, lty = 2, col = "grey")
+legend("bottomright",
+       legend = c(
+         paste0("LR  AUC=", round(auc(roc_lr_test),  3)),
+         paste0("RF  AUC=", round(auc(roc_rf_test),  3)),
+         paste0("XGB AUC=", round(auc(roc_xgb_test), 3))
+       ),
+       col = c("steelblue", "forestgreen", "darkorange"),
+       lwd = 2)
+
+# ── 3. Predicted probability distributions ────────────────────────────────────
+# Shows how confident each model is — well-calibrated models
+# should have peaks near 0 and 1, not clustered around 0.5
+tibble(
+  prob   = c(test_prob_lr, test_prob_rf, test_prob_xgb),
+  model  = rep(c("LR", "RF", "XGB"), each = length(test_prob_lr)),
+  actual = rep(as.character(test_data$did_win), 3)
+) %>%
+  ggplot(aes(x = prob, fill = actual)) +
+  geom_histogram(bins = 40, alpha = 0.7, position = "identity") +
+  geom_vline(xintercept = 0.5, linetype = "dashed", color = "black") +
+  facet_wrap(~ model) +
+  scale_fill_manual(values = c("win" = "steelblue", "loss" = "tomato")) +
+  theme_minimal() +
+  labs(title    = "Predicted probability distributions — Test Set",
+       subtitle = "Well-separated distributions indicate confident predictions",
+       x = "P(win)", y = "Count", fill = "Actual")
+```
+
+As we expect confusion matrices show that all models have similar true positive and true negative counts, with XGBoost having the highest overall accuracy. The ROC curves confirm that XGBoost has the best discrimination ability (AUC=0.846), followed by RF (AUC=0.829) and LR (AUC=0.788). The predicted probability distributions show that XGBoost produces more confident predictions (more values near 0 and 1) compared to LR, which has a wider spread around 0.5 — consistent with its lower AUC.
+
+------------------------------------------------------------------------
+
+# 17. Discussion
+
+We started with our hypothesis:
+"While ATP match outcomes are primarily determined by relative player ranking, historically engineered form and serve-style features provide measurable additional predictive power, and the relative contribution of each feature class differs across model families."
+We confirmed this hypothesis through a comprehensive modelling pipeline:
+
+-We engineered a rich set of features capturing player form, serve style, fatigue, H2H history, and surface-specific performance, extending the feature space from basic ranking to 61 variables.
+-All three models showed substantial performance gains from engineered features over ranking alone — confirming that form and serve statistics add genuine predictive signal beyond what ranking captures.
+-Feature importance analysis confirmed that form and serve features are among the strongest predictors, particularly diff_hold_pct and diff_surface_win_rate, which appeared consistently across both method families.
+
+XGBoost achieved the best test performance (AUC=0.846, accuracy=76.3%), followed by RF (AUC=0.829) and LR (AUC=0.788). The consistent gap between LR and tree methods suggests genuine non-linear interactions in the data that linear models cannot capture.
+All models substantially outperform the rank heuristic baseline (~63%), validating the overall approach.
+
+
+
+```{r session-info, echo=FALSE}
+cat("\nSession info:\n")
+sessionInfo()
+```

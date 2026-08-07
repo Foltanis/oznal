@@ -903,7 +903,7 @@ that whoever appears in the winner column wins.
 
 We convert each match into **two rows**: once from the winner's
 perspective (`did_win = 1`) and once from the loser's perspective
-(`did_win = 0`). All features are assigned from the focal player's point
+(`did_win = 0`). All features are assigned from the local player's point
 of view, and difference features are negated for the loser's row. This
 produces a perfectly balanced 50/50 target with no identity leakage.
 
@@ -1148,19 +1148,19 @@ cat("Continuous features (", length(continuous_features), "):",
 
 ```{r corr-continuous, fig.width=14, fig.height=12}
 cont_data <- player_perspective %>% select(all_of(continuous_features))
-cor_cont <- cor(cont_data, use = "pairwise.complete.obs")
+cor_cont  <- cor(cont_data, use = "pairwise.complete.obs")
 
 corrplot(cor_cont,
-         method  = "color",
-         type    = "upper",
-         tl.cex  = 0.5,
-         tl.col  = "black",
-         addCoef.col = "black",
-         number.cex  = 0.25,
+         method        = "color",
+         type          = "upper",
+         tl.cex        = 0.5,
+         tl.col        = "black",
+         addCoef.col   = "black",
+         number.cex    = 0.25,
          number.digits = 2,
-         diag    = FALSE,
-         title   = "Pearson correlation — continuous features",
-         mar     = c(0, 0, 2, 0))
+         diag          = FALSE,
+         title         = "Pearson correlation — continuous features",
+         mar           = c(0, 0, 2, 0))
 
 cor_pairs <- cor_cont %>%
   as.data.frame() %>%
@@ -1168,10 +1168,12 @@ cor_pairs <- cor_cont %>%
   pivot_longer(-feature_a, names_to = "feature_b", values_to = "correlation") %>%
   filter(feature_a < feature_b) %>%
   mutate(abs_corr = abs(correlation)) %>%
-  arrange(desc(abs_corr))
+  arrange(desc(abs_corr)) %>%
+  slice_head(n = 15) %>%
+  select(-abs_corr)
 
-knitr::kable(cor_pairs %>% select(-abs_corr), digits = 3,
-             caption = "Pearson correlations — all continuous pairs (sorted by |r|)")
+knitr::kable(cor_pairs, digits = 3,
+             caption = "Pearson correlations — top 15 continuous pairs (sorted by |r|)")
 ```
 We can see that many features correlate with their original counterparts. For 
 example, diff_h2h_win_rate correlates heavily with player_h2h_win_rate. These 
@@ -1206,17 +1208,19 @@ pb_wide <- pb_results %>%
   pivot_wider(id_cols = continuous, names_from = binary, values_from = r_pb) %>%
   mutate(max_abs = do.call(pmax, across(all_of(binary_features), abs))) %>%
   arrange(desc(max_abs)) %>%
+  slice_head(n = 15) %>%
   select(-max_abs)
 
 knitr::kable(pb_wide, digits = 3,
-             caption = "Point-biserial correlations (continuous × binary)")
+             caption = "Point-biserial correlations — top 15 (continuous × binary)")
 
 pb_ranked <- pb_results %>%
   arrange(desc(abs_r)) %>%
-  select(continuous, binary, r_pb, abs_r)
+  slice_head(n = 15) %>%
+  select(continuous, binary, r_pb)
 
-knitr::kable(pb_ranked %>% select(-abs_r), digits = 3,
-             caption = "Point-biserial correlations — all pairs (sorted by |r|)")
+knitr::kable(pb_ranked, digits = 3,
+             caption = "Point-biserial correlations — top 15 pairs (sorted by |r|)")
 ```
 We do not observe any significant correlation. The most notable one is that the 
 number of aces and height correlate most strongly with players of North American
@@ -1258,11 +1262,16 @@ cv_pairs <- cv_mat %>%
   rownames_to_column("feature_a") %>%
   pivot_longer(-feature_a, names_to = "feature_b", values_to = "cramers_v") %>%
   filter(feature_a < feature_b) %>%
-  arrange(desc(cramers_v))
+  arrange(desc(cramers_v)) %>%
+  slice_head(n = 15)
 
 knitr::kable(cv_pairs, digits = 3,
-             caption = "Cramér's V — all binary pairs (sorted by V)")
+             caption = "Cramér's V — top 15 pairs (binary × binary features)")
 ```
+We see high correlation between the surface features, as well as a noticeable 
+correlation between Europe and other places of origin. The simple explanation 
+for this behaviour is that the features were created by one-hot encoding, so 
+they naturally correlate.
 
 ### 15.2.4 Ordinal × other features — Spearman correlation
 
@@ -1294,13 +1303,21 @@ ord_wide <- ord_results %>%
   pivot_wider(id_cols = other, names_from = ordinal, values_from = rho) %>%
   mutate(max_abs = pmax(abs(tourney_level_ord), abs(round_ord))) %>%
   arrange(desc(max_abs)) %>%
+  slice_head(n = 15) %>%
   select(-max_abs)
 
 knitr::kable(ord_wide, digits = 3,
-             caption = "Spearman correlations (ordinal × other features)")
+             caption = "Spearman correlations — top 15 (ordinal × other features)")
 ```
+In the ordinal data we do not observe any significant correlation.
 
-## 15.3b Final feature set definition
+## 15.3 Final feature set definition
+
+After a thorough analysis of all correlations we decided to make our main 
+features predominantly diff features. Ordinal features do not show high 
+correlation, and while binary features do exhibit collinearity, this is 
+expected due to one-hot encoding and should not pose a problem. The final 
+features are:
 
 ```{r final-features}
 final_features <- c(
@@ -1371,18 +1388,53 @@ player_perspective %>%
   theme_minimal() +
   labs(title = "Feature density by outcome",
        x = "Value", y = "Density", fill = "Outcome")
-# rank_diff shows strong separation — winners have clearly positive values (lower=better rank).
-# diff_hold_pct and diff_surface_win_rate also separate well — serve and surface
-# dominance are genuine predictive signals beyond ranking alone.
-# diff_form_last5 separates modestly — recent form helps but is noisier.
-# diff_h2h_win_rate is concentrated near 0 — most matchups have no prior meetings,
-# so H2H will only help for repeated top-player encounters.
+```
+
+The remaining continuous difference features cover serve mechanics,
+physical attributes, and activity levels. These are secondary signals
+that may add predictive power on top of ranking and form.
+
+```{r eda-density-serve, fig.width=12, fig.height=8}
+serve_diffs <- c("diff_1stserve_pct", "diff_avg_aces", "diff_tiebreak_win_rate",
+                 "diff_matches_last_30d", "ht_diff", "age_diff", "rank_ratio")
+
+player_perspective %>%
+  select(all_of(serve_diffs), did_win) %>%
+  pivot_longer(-did_win, names_to = "feature", values_to = "value") %>%
+  ggplot(aes(x = value, fill = did_win)) +
+  geom_density(alpha = 0.5) +
+  facet_wrap(~ feature, scales = "free") +
+  scale_fill_manual(values = c("loss" = "tomato", "win" = "steelblue")) +
+  theme_minimal() +
+  labs(title = "Feature density by outcome — serve, physical & activity features",
+       x = "Value", y = "Density", fill = "Outcome")
+```
+
+Context variables (tournament round, level, and surface) set the stage
+for each match. These are not player-specific but affect match dynamics —
+later rounds are more competitive, Grand Slams attract different effort,
+and surface dictates playing style.
+
+```{r eda-density-context, fig.width=12, fig.height=6}
+context_feats <- c("round_ord", "tourney_level_ord",
+                   "surface_clay", "surface_grass", "surface_hard")
+
+player_perspective %>%
+  select(all_of(context_feats), did_win) %>%
+  pivot_longer(-did_win, names_to = "feature", values_to = "value") %>%
+  ggplot(aes(x = value, fill = did_win)) +
+  geom_density(alpha = 0.5) +
+  facet_wrap(~ feature, scales = "free") +
+  scale_fill_manual(values = c("loss" = "tomato", "win" = "steelblue")) +
+  theme_minimal() +
+  labs(title = "Feature density by outcome — context variables",
+       x = "Value", y = "Density", fill = "Outcome")
 ```
 
 ## 15.5 Linearity check: rank_diff vs win probability
 
-If the relationship is approximately sigmoid (S-curve), logistic
-regression is well-specified. If there are plateaus or non-monotonicities,
+If the relationship is approximately sigmoid, logistic
+regression is well-specified. If there are outliers from sigmoid,
 tree models will capture patterns that LR misses.
 
 ```{r eda-linearity, fig.width=10, fig.height=5}
@@ -1409,12 +1461,12 @@ player_perspective %>%
        subtitle = "Smooth curve ≈ sigmoid → LR is reasonable; deviations → trees add value",
        x = "Rank difference (positive = player ranked better)",
        y = "Win rate", size = "Matches")
-# The relationship is approximately sigmoid in the middle range, which validates the
-# logistic regression specification. However, at extreme rank differences (>200)
-# the curve flattens — a player ranked 500 vs 700 wins at nearly the same rate
-# as 300 vs 500. This diminishing-returns pattern is a mild non-linearity that
-# tree models can exploit but LR cannot.
 ```
+The relationship is approximately sigmoid in the middle range, which validates
+the logistic regression specification. However, at extreme rank differences
+(>200) the curve flattens — a player ranked 500 vs 700 wins at nearly the same
+rate as 300 vs 500. This diminishing-returns pattern is a mild non-linearity that
+tree models can exploit but LR cannot.
 
 ## 15.6 Surface × rank_diff interaction
 
@@ -1454,12 +1506,12 @@ player_perspective %>%
        subtitle = "Diverging curves = interaction effect → trees capture this, LR does not",
        x = "Rank difference", y = "Win rate",
        color = "Surface", size = "Matches")
-# If the curves diverge, it means rank difference predicts differently on each surface.
-# Clay tends to favour the better-ranked player more (fewer upsets — longer rallies
-# reduce serve advantage and variance). Grass has more upsets at moderate rank
-# differences due to serve dominance. This interaction is invisible to main-effect LR
-# but is automatically captured by tree splits in RF/XGBoost.
 ```
+The curves diverge, it means rank difference predicts differently on each 
+surface. Clay tends to favour the better-ranked player more (longer rallies
+reduce serve advantage and variance). Grass has more upsets at moderate rank
+differences due to serve dominance. This interaction is invisible to main-effect
+LR but is automatically captured by tree splits in RF/XGBoost.
 
 ## 15.7 Temporal stability of features
 
@@ -1480,12 +1532,12 @@ player_perspective %>%
   labs(title = "Feature distributions across years",
        subtitle = "Stable distributions validate temporal split; shifts warn of concept drift",
        x = "Year", y = "Value")
-# rank_diff is stable across years — the ranking system is consistent.
-# diff_hold_pct and diff_surface_win_rate may show slight trends as the game
-# evolves (e.g. surfaces becoming faster), but the overall shape is consistent
-# enough that a model trained on 2015-2022 should generalise to 2023-2024.
-# This confirms the temporal split is valid and not adversely affected by drift.
 ```
+rank_diff is stable across years — the ranking system is consistent.
+diff_hold_pct and diff_surface_win_rate may show slight trends as the game
+evolves (e.g. surfaces becoming faster), but the overall shape is consistent
+enough that a model trained on 2015-2022 should generalise to 2023-2024.
+This confirms the temporal split is valid and not adversely affected by drift.
 
 ------------------------------------------------------------------------
 
@@ -1513,10 +1565,10 @@ cat("Test: ", nrow(test_data),  "rows —", nrow(test_data)  / 2, "matches (2024
 We define two feature partitions for Scenario 1. Each partition answers
 a different question when used to train the same set of models:
 
--   **Context partition**: Can ranking, form, H2H, and fatigue alone
-    predict outcomes?
--   **Serve partition**: Do serve-style statistics add predictive power
-    on top of rank?
+ - History partition: Can historically engineered features positively 
+ contribute to prediction?
+ - Main partition: Are original features (player rank, basic metrics) enough 
+ for prediction?
 
 ```{r feature-sets}
 # all colnames
@@ -1713,11 +1765,12 @@ pheatmap(
 )
 ```
 
-The dendrogram on both axes groups features by similarity of their
-correlation profiles. Tightly clustered features (e.g. rank-related
-features, serve-style features) share overlapping information — the VIF
-analysis above confirms which of these are redundant. Features that
-cluster separately carry independent predictive signal.
+Clustered heatmap on both axes groups features by similarity of their correlation
+profiles. Tightly clustered features (e.g. rank-related features,
+serve-style features) share overlapping information — the VIF analysis above
+confirms which of these are redundant. Features that cluster separately carry
+independent predictive signal. The largest cluster can be observed in country
+of origin.
 
 ------------------------------------------------------------------------
 
