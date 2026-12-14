@@ -1,0 +1,55 @@
+
+## XGBoost settings chosen on 2023 
+ features depth mcw rounds logloss
+  project     5  50    202   0.613
+ with_elo     7  50    200   0.613
+
+XGB AUC on all 2024 matches: original order 0.858 | fixed order 0.722 
+
+## Original leaky features, XGB ev > 0 (profit not real) 
+ bets avg_price    roi      lo   hi
+  484      3.17 0.0503 -0.0539 0.16
+
+Odds matched: 579 of 581 
+
+## DEVELOPMENT 2024 - prediction quality on matches with odds 
+    model   n accuracy   auc logloss
+ p_market 579    0.758 0.837   0.503
+      xgb 579    0.736 0.815   0.529
+       lr 579    0.725 0.813   0.535
+       rf 579    0.724 0.808   0.537
+  xgb_elo 579    0.727 0.818   0.524
+
+## DEVELOPMENT 2024 - information added to the market price 
+   model     coef    se p_value
+     xgb -0.09624 0.245   0.694
+      lr  0.00976 0.239   0.967
+      rf -0.16067 0.228   0.481
+ xgb_elo -0.04828 0.251   0.848
+
+## DEVELOPMENT 2024 - ROI per flat bet, margin 4.61 % 
+                                     rule bets avg_price     roi      lo      hi
+                           A  XGB, ev > 0  433      4.16 -0.2005 -0.3478 -0.0292
+                         B  XGB, ev > 5 %  348      4.63 -0.1931 -0.3637  0.0172
+ C  XGB, ev > 0, Masters 1000, price <= 3   56      1.98  0.1310 -0.1364  0.4013
+       D  XGB + Elo, ev > 5 %, price <= 2   74      1.57  0.0967 -0.0763  0.2617
+    E  favourite q >= 70 %, XGB p >= 60 %  312      1.17  0.0248 -0.0197  0.0687
+         F  favourite q >= 70 %, no model  324      1.18  0.0216 -0.0229  0.0644
+
+## DEVELOPMENT 2024 - ROI per flat bet, margin 2.00 % 
+                                     rule bets avg_price     roi       lo      hi
+                           A  XGB, ev > 0  509      3.99 -0.1708 -0.30051 -0.0181
+                         B  XGB, ev > 5 %  386      4.54 -0.1801 -0.34164  0.0167
+ C  XGB, ev > 0, Masters 1000, price <= 3   70      1.90  0.0675 -0.16385  0.2973
+       D  XGB + Elo, ev > 5 %, price <= 2  115      1.55  0.0629 -0.06914  0.1911
+    E  favourite q >= 70 %, XGB p >= 60 %  312      1.20  0.0508  0.00526  0.0959
+         F  favourite q >= 70 %, no model  324      1.21  0.0476  0.00191  0.0915
+
+## DEVELOPMENT 2024 - ROI per flat bet, margin 0.00 % 
+                                     rule bets avg_price     roi      lo      hi
+                           A  XGB, ev > 0  579      3.82 -0.1460 -0.2582 -0.0101
+                         B  XGB, ev > 5 %  430      4.37 -0.1668 -0.3236  0.0160
+ C  XGB, ev > 0, Masters 1000, price <= 3   77      1.82  0.0533 -0.1588  0.2637
+       D  XGB + Elo, ev > 5 %, price <= 2  138      1.53  0.0841 -0.0371  0.1963
+    E  favourite q >= 70 %, XGB p >= 60 %  312      1.23  0.0718  0.0254  0.1178
+         F  favourite q >= 70 %, no model  324      1.23  0.0686  0.0219  0.1134

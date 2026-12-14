@@ -161,8 +161,9 @@ matches %<>% select(-c(tourney_level, round))
 # date from numeric format
 matches %<>% mutate(tourney_date = ymd(tourney_date))
 
-# sort by date
-matches %<>% arrange(tourney_date)
+# sort by playing order: all rounds share one tourney_date and some files list the final first
+# the bronze medal match (round_ord 1) is played after the semi-finals (7)
+matches %<>% arrange(tourney_date, if_else(round_ord == 1, 7.5, round_ord), match_num)
 
 # match number have no meaning for the model
 matches %<>% select(-match_num)

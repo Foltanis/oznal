@@ -11,7 +11,16 @@
 .DS_Store
 Thumbs.db 
 
+# downloaded odds and results (TML does not allow redistribution)
+betting/data/
+
 # models
 *.rds
 
 CLAUDE.md
+
+# knitr cache (up to 97 MB per file, rebuilt by knitting)
+*_cache/
+
+# local Claude session transcripts
+CC-Session-Logs/

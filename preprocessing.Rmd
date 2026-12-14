@@ -235,11 +235,11 @@ matches %<>% mutate(
 
 Tournament ID and name are redundant — tournament characteristics are
 captured by `tourney_level`, `surface`, and `draw_size`. Player names
-are redundant given player IDs. Match number is an arbitrary ordering
-within a tournament with no predictive meaning.
+are redundant given player IDs. `match_num` is not a feature either, but
+it is kept until section 5.5, where it is needed to put matches in playing order.
 
 ```{r drop-identifiers}
-matches %<>% select(-c(tourney_id, tourney_name, winner_name, loser_name, match_num))
+matches %<>% select(-c(tourney_id, tourney_name, winner_name, loser_name))
 ```
 
 ------------------------------------------------------------------------
@@ -397,11 +397,18 @@ step is critical** — every rolling feature computed later must only look
 backwards in time. Sorting before computing rolling statistics ensures
 we never accidentally use future information.
 
+The date alone is not enough: `tourney_date` is the start of the tournament,
+so all its rounds share one date, and the 2019, 2020 and 2022–2024 files list
+the final first. We therefore also sort by round and match number. Without
+this, the features of an early round contain results of the later rounds.
+
 ```{r parse-date}
 matches %<>%
   mutate(match_date = ymd(tourney_date)) %>%
   select(-tourney_date) %>%
-  arrange(match_date)
+  # the bronze medal match (round_ord 1) is played after the semi-finals (7)
+  arrange(match_date, if_else(round_ord == 1, 7.5, round_ord), match_num) %>%
+  select(-match_num)
 ```
 
 ------------------------------------------------------------------------
@@ -590,7 +597,7 @@ no `form_last5`). These NAs are handled by median imputation in step 11.
 
 ## 8.1 General rolling stats
 
-```{r rolling-stats, cache=TRUE}
+```{r rolling-stats}
 compute_player_rolling_stats <- function(df) {
   df %>%
     group_by(player_id) %>%
@@ -767,7 +774,7 @@ information beyond general ranking, particularly for top players who
 meet repeatedly. We compute cumulative H2H win rates using only matches
 that occurred strictly before the current match.
 
-```{r h2h, cache=TRUE}
+```{r h2h}
 compute_h2h <- function(df) {
   matches_h2h <- df %>%
     select(match_id, match_date, winner_id, loser_id) %>%

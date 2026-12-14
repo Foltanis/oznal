@@ -1,0 +1,4 @@
+model,accuracy,precision,recall,f1,auc
+LR  — Partition B,0.6216,0.6205,0.6264,0.6234,0.6853
+RF  — Partition B,0.6561,0.656,0.6563,0.6561,0.7174
+XGB — Partition B,0.6537,0.6539,0.6532,0.6535,0.7193

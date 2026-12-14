@@ -49,11 +49,11 @@ evaluate_model <- function(pred_prob, actual, threshold = 0.5) {
 
 # ── Best tuned parameters ─────────────────────────────────────────────────────
 BEST_PARAMS <- list(
-  lr  = list(alpha = 0.9, lambda_auto = TRUE),
-  rf  = list(ntree = 600, mtry = 42, nodesize = 1),
-  xgb = list(eta = 0.05, max_depth = 19,
-             min_child_weight = 50, nrounds = 1000,
-             subsample = 1, colsample_bytree = 1)
+  lr  = list(alpha = 0.3, lambda_auto = TRUE),
+  rf  = list(ntree = 600, mtry = 7, nodesize = 1),
+  xgb = list(eta = 0.05, max_depth = 7,
+             min_child_weight = 5, nrounds = 1000,
+             subsample = 1, colsample_bytree = 0.6)
 )
 
 # =============================================================================
@@ -973,7 +973,7 @@ server <- function(input, output, session) {
     }) %>%
       datatable(options=list(dom="t", pageLength=10), rownames=FALSE) %>%
       formatStyle("AUC",
-                  background=styleColorBar(range(0.7, 0.9), "lightblue"),
+                  background=styleColorBar(range(0.5, 0.9), "lightblue"),
                   backgroundSize="100% 90%", backgroundRepeat="no-repeat",
                   backgroundPosition="center")
   })

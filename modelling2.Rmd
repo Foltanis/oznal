@@ -21,7 +21,9 @@ knitr::opts_chunk$set(
   warning = FALSE,
   message = FALSE,
   fig.width  = 10,
-  fig.height = 6
+  fig.height = 6,
+  # cached models must be retrained when the data change
+  cache.extra = tools::md5sum("processed/train_data.csv")
 )
 ```
 
@@ -272,7 +274,7 @@ lr_coefs %>%
 
 The most informative feature is `diff_hold_pct` — the difference in serve hold percentage between the two players. Players who hold serve better are more likely to win, which is intuitive. The model also retained absolute hold percentages for each player separately, likely because the absolute values carry additional context beyond the difference alone — two players holding at 80% vs 60% is a fundamentally different match from 50% vs 30% despite identical difference. The same pattern appears for surface win rate. 
 
-For first serve percentage only `player_1stserve_pct` survived, suggesting the opponent's value adds less marginal information here.
+For first serve percentage both `diff_1stserve_pct` and `player_1stserve_pct` are kept (the opponent's absolute value is not among the input features).
 
 Rank features are absent from the top 20 despite being strong predictors in the baseline analysis. This is most likely a scaling artifact — `rank_diff` spans thousands of units while percentages span 0–1, so ridge shrinks rank coefficients heavily in raw units. This does not affect predictions since glmnet standardizes internally, but it makes raw coefficients incomparable across features. But for example `rank_ratio` shouldn't have this issue and model still doesnt value it as we would expected.
 
@@ -363,13 +365,13 @@ rf_imp %>%
        x = "", y = "Importance")
 ```
 
-Random Forest feature importances tell a strikingly different story from Logistic Regression. The top feature is diff_matches_last_30d (64.2) — the fatigue difference between players — which barely appeared in LR. This makes sense for a tree-based model: fatigue likely has a threshold effect (e.g. playing 8+ matches in 30 days hurts performance noticeably, but 3 vs 5 barely matters), which RF captures naturally through splits while LR cannot.
+Random Forest feature importances tell a different story from Logistic Regression. The top three features, `diff_surface_win_rate` (49.6), `rank_ratio` (49.1) and `rank_points_diff` (46.8), are almost equally important, and the rest decline gradually without a single dominant predictor. The fatigue difference `diff_matches_last_30d` (30.4) is only in the middle of the list, although it does not appear in LR's top 20 at all.
 
-Rank-related features (rank_ratio, rank_points_diff, rank_diff) appear prominently at positions 2, 4, and 11 — confirming they are genuinely important predictors. Their absence from LR's top 20 was purely a scaling artifact as discussed earlier.
+Rank-related features (rank_ratio, rank_points_diff, rank_diff) appear prominently at positions 2, 3 and 4 — confirming they are genuinely important predictors. Their absence from LR's top 20 was mostly a scaling artifact as discussed earlier.
 
 Surface win rate features appear in both models, making these the most robust predictors — consistently informative regardless of model family.
 
-year appearing at position 16 is an interesting finding. RF has detected a temporal trend in the data — the sport or ranking system may have shifted subtly across 2015–2024 in ways that affect match predictability. This warrants caution when applying the model beyond the training period.
+`year` is not among the top 20 features, so RF does not rely on a temporal trend in the data.
 
 
 ------------------------------------------------------------------------
@@ -486,7 +488,7 @@ xgb_imp %>%
 ```
 
 
-XGBoost's top features are somewhat similar to RF, with `rank_ratio`, `diff_matches_last_30d`, and `rank_points_diff` appearing at the top. However, XGBoost also highlights `year` and `age_diff` as important features, which were not as prominent in RF. This suggests that XGBoost may be capturing some temporal trends and age-related effects that RF does not prioritize as much.
+XGBoost's top features are similar to RF, with `rank_ratio`, `rank_points_diff`, and `diff_surface_win_rate` at the top. The gain is much more concentrated, though: `rank_ratio` alone provides about 44% of it. XGBoost also ranks `age_diff` higher (position 6) than RF does, which suggests that it captures age-related effects that RF does not prioritize as much.
 ------------------------------------------------------------------------
 
 # 8. Results Comparison
@@ -506,7 +508,7 @@ all_metrics %>%
 ```
 
 
-As we can see from table, with partition A features, all models perform similarly, with accuracies around 62-63% and AUCs around 0.68-0.70. This suggests that the baseline pre-match features have limited predictive power on their own. With partition B features, all models see a significant boost in performance, with accuracies around 70-75% and AUCs around 0.78-0.84. This indicates that the engineered historical and rolling features provide substantial additional predictive information beyond the baseline features. The tree-based models (RF and XGB) outperform logistic regression, especially with partition B, suggesting they are better at capturing the complex relationships in the data.
+As we can see from table, with partition A features, all models perform similarly, with accuracies around 63-64% and AUCs around 0.69-0.70. Accuracy is no better than the rank heuristic (63.3%), so the remaining baseline pre-match features add little to the ranking. With partition B features, all models improve slightly, to accuracies around 64-65% and AUCs around 0.705-0.713. The engineered historical and rolling features therefore provide additional predictive information, but the gain is small (0.007 AUC for LR, 0.021 for RF, 0.011 for XGB). The tree-based models (RF and XGB) outperform logistic regression on partition B by less than 0.01 AUC, so most of the signal is already captured by a linear model.
 
 
 ## 8.3 ROC curves — Partition B
@@ -534,7 +536,7 @@ legend("bottomright",
        col = c("steelblue", "forestgreen", "darkorange"),
        lwd = 2)
 ```
-The ROC curves show that all models on partition B (all data) perform better than random (the diagonal line) or our baseline with ~62% accurecy, with XGBoost having the highest AUC, followed by Random Forest, and then Logistic Regression. This visualizes the superior discriminative ability of the tree-based models, especially XGBoost, in distinguishing between wins and losses.
+The ROC curves show that all models on partition B (all data) perform better than random (the diagonal line). The three curves almost overlap: Random Forest (AUC=0.713) and XGBoost (AUC=0.712) are practically equal, and Logistic Regression (AUC=0.705) is just below them.
 
 
 ## 8.4 Cross-model feature importance comparison
@@ -596,9 +598,9 @@ importance_comparison %>%
        subtitle = "Features consistent across both method families are most robust",
        x = "", y = "", fill = "Normalised\nImportance")
 ```
-We can see comparison table where we can see effects which we have discussed before — `diff_surface_win_rate` is the only features that is consistently highly important across all three methods. 
+We can see comparison table where we can see effects which we have discussed before — `diff_surface_win_rate` and `diff_hold_pct`, together with the surface win rates of both players, are the only features in the top 10 of all three methods.
 
-Rank-related features (rank_ratio, rank_points_diff) are highly important in RF and XGB. Fatigue (diff_matches_last_30d) is very important for the tree-based models.
+Rank-related features (rank_ratio, rank_points_diff) are highly important in RF and XGB. Fatigue (diff_matches_last_30d) has only a moderate importance in RF and a low one in XGB.
 
 # 9 Feature space partitioning and dimensionality reduction
 
@@ -661,7 +663,7 @@ lasso_selected_features <- lasso_coefs %>%
 ```
 
 
-We reduced the feature space from 61 to 13 features using lasso regression, which should help improve model interpretability and potentially reduce overfitting in subsequent models. The selected features are those with the strongest linear relationships to the target variable, as determined by the lasso's ability to shrink less important coefficients to zero. Additionally we used trashold of 0.05 to remove features with very small coefficients that likely have negligible impact on predictions, further simplifying the model.
+We reduced the feature space from 61 to 10 features using lasso regression, which should help improve model interpretability and potentially reduce overfitting in subsequent models. The selected features are those with the strongest linear relationships to the target variable, as determined by the lasso's ability to shrink less important coefficients to zero. Additionally we used trashold of 0.05 to remove features with very small coefficients that likely have negligible impact on predictions, further simplifying the model. The threshold is applied to raw coefficients, so it also removes all ranking features, whose coefficients are tiny only because of their scale. This costs performance, as we will see in section 11.
 
 
 
@@ -800,7 +802,7 @@ From plots we can see how each PCA dimension add to the variance explained.
 
 Then first 10 PC equations show which original features contribute most to each component, giving us some interpretability of what each component represents in terms of the original features. We can also see that as a histograms, we can see in first 2 similar features as we saw in our models — surface win rates, hold percentages, rank features, and fatigue features all contribute to the top components, confirming their importance in the data structure. PC3 and PC4 other features not seen yet (models didnt add so much value to them) as hight and aces related features.
 
-Last graph show how comulativ variance is explained by adding more component, and we can see that 38 components are needed to lick 95% variance explained line, which is a common threshold for retaining most of the information while reducing dimensionality and it's same  number of features as in Partition A as we discussed before, so we can compare performance of PCA-reduced Partition B to original Partition A to see if dimensionality reduction helps or hurts.
+Last graph show how comulativ variance is explained by adding more component, and we can see that 39 components are needed to reach the 95% variance explained line, which is a common threshold for retaining most of the information while reducing dimensionality. We use 38, which is just below it, because it's the same number of features as in Partition A as we discussed before, so we can compare performance of PCA-reduced Partition B to original Partition A to see if dimensionality reduction helps or hurts.
 
 
 # 10 Models performence on lasso-selected features and PCA components
@@ -992,7 +994,7 @@ original_feature_importance %>%
        x = "", y = "Weighted contribution")
 ```
 
-The RF on lasso-selected features have also strongest feature `diff_matches_last_30d`, which is consistent with the original RF on Partition B, confirming its importance. `diff_surface_win_rate` is also present in the top features. Other features which were important in the original RF but not selected by lasso (like `rank_ratio`) are not present here, which suggests that their importance in the original RF may have been due to interactions or non-linear effects that lasso did not capture.
+The RF on lasso-selected features has `diff_surface_win_rate` as its strongest feature, followed by `diff_form_last10` and `diff_hold_pct`, which is consistent with the original RF on Partition B, where `diff_surface_win_rate` was also first. Ranking features such as `rank_ratio`, which were important in the original RF, are not present here because the lasso threshold removed them.
 
 
 We tried to interpret the PCA-based RF feature importance by projecting it back to the original features using the loadings. This gives us a weighted contribution of each original feature based on how much it contributes to the important PCA components. The top feature is `diff_surface_win_rate`, which was also important in the original RF and other models, but then there are many features related to where players come from which is not something we have seen before, and also not something that is directly interpretable in terms of player performance, so it may be capturing some latent structure in the data that is not easily explained by the original features. This highlights one of the challenges with PCA-based models — while they can capture complex patterns, interpreting the importance of original features can be more difficult compared to models trained on the original feature space or lasso-selected features.
@@ -1080,10 +1082,10 @@ xgb.importance(model = xgb_pca) %>%
        subtitle = "Component names not directly interpretable — see loading plot above",
        x = "", y = "Gain")
 ```
-The XGBoost lasso top features are `diff_surface_win_rate`, `diff_matches_last_30d`,  and then hold and 1st serve related features these are also top features in lasso random forest.
+The XGBoost lasso top features are `diff_surface_win_rate` (more than half of the total gain), `diff_form_last10`, `diff_hold_pct` and `diff_tiebreak_win_rate`, which are also the top four features in lasso random forest.
 
   
-For PCA-based XGBoost, strongly dominates PC1 which is driven by rank points difference, hold percentage difference, recent form differences, surface win rate difference, tiebreak win rate difference, and fatigue (matches last 30d). This suggests that the most important latent factor captured by PCA and used by XGBoost is a combination of player ranking, recent performance, and surface-specific performance, which aligns with our understanding of key factors in tennis match outcomes.
+For PCA-based XGBoost, strongly dominates PC1 which is driven by hold percentage difference, rank points difference, recent form differences, surface win rate difference, tiebreak win rate difference, and rank difference. This suggests that the most important latent factor captured by PCA and used by XGBoost is a combination of player ranking, recent performance, and surface-specific performance, which aligns with our understanding of key factors in tennis match outcomes.
 
 
 # 11. Results Comparison
@@ -1104,7 +1106,7 @@ all_metrics_lasso_pca %>%
 ```
 When we compare the models trained on lasso-selected features and PCA components to the original models trained on the full feature set (Partition B), we can see that both dimensionality reduction techniques lead to a decrease in performance compared to the full feature set, which is expected since we are reducing the amount of information available to the models. 
 
-However, the PCA-based models perform little better than the lasso-based models, but difference is 1 percentage point or less, which suggests that PCA is retaining more of the predictive information in the data compared to lasso, but using 25 more "features" (38 vs 13), which suggests that PCA is able to capture more of the variance in the data compared to lasso, which is more aggressive in feature selection. The original models on Partition B still outperform both dimensionality reduction approaches, indicating that while reducing dimensionality can help with interpretability and potentially reduce overfitting, it may also lead to loss of important information that affects model performance.
+The PCA-based models (AUC 0.700-0.705) are only about 0.01 or less below the full feature set (0.705-0.713). The lasso-based models are clearly worse (AUC 0.650-0.666), even below Partition A (0.69-0.70), because the lasso threshold removed the ranking features. PCA keeps the information from ranking in its 38 components, while the lasso partition has only 10 features. The original models on Partition B still outperform both dimensionality reduction approaches, indicating that while reducing dimensionality can help with interpretability and potentially reduce overfitting, it may also lead to loss of important information that affects model performance.
 
 ## 9.3 ROC curves
 
@@ -1141,7 +1143,7 @@ legend("bottomright", cex = 0.8,
        lwd    = 2)
 ```
 
-The ROC curves show that the PCA-based models (dashed lines) generally have better AUC than the lasso-based models (solid lines), which is consistent with the metrics table. But still both are below the original models on Partition B, and with small differences between them.
+The ROC curves show that the PCA-based models (dashed lines) have better AUC than the lasso-based models (solid lines), which is consistent with the metrics table. The difference is about 0.04-0.05 AUC. Both are below the original models on Partition B, PCA only slightly.
 
 ## 9.4 Cross-model feature importance comparison (Lasso partition)
 
@@ -1200,7 +1202,7 @@ importance_comparison %>%
        x = "", y = "", fill = "Normalised\nImportance")
 ```
 
-This comparison have more consistency across models than the original feature importance tables, reason can be we have less features and those that are most important are more likely to be selected by all models. `diff_surface_win_rate` and hold and 1st serve related features are consistently important across all three methods, which reinforces their importance as predictors of match outcomes.
+This comparison have more consistency across models than the original feature importance tables, reason can be we have less features and those that are most important are more likely to be selected by all models. `diff_surface_win_rate`, `diff_hold_pct` and `diff_form_last10` are consistently important across all three methods, which reinforces their importance as predictors of match outcomes.
 
 
 # 12 SCENARIO 4
@@ -1478,9 +1480,9 @@ scenario4_metrics %>%
 ```
 
 We trained shallow decision trees (depth 3 and 4) on the training data using lasso-selected features to produce interpretable classification rules. Each internal node shows the splitting condition, the majority class at that point, and the class distribution of training samples reaching it. Each leaf shows the predicted win probability and its log-odds equivalent — a log-odds of +1.0 means the model is strongly predicting a win, while values near 0 indicate uncertainty.
-This visualization serves as an interpretable proxy for the more complex models. While a depth-3 tree uses only 7 splits to classify all matches, XGBoost uses 300+ sequential trees each correcting the errors of previous ones. The shallow tree captures the most dominant patterns.
+This visualization serves as an interpretable proxy for the more complex models. While the depth-3 tree uses only 3 splits to classify all matches, XGBoost on the same features uses 46 sequential trees each correcting the errors of previous ones. The shallow tree captures the most dominant patterns.
 
-Also there is a comparison of the metrics of these interpretable models against the full lasso-based models. The 2-feature LR heatmap model has much lower performance than the full lasso model, which is expected since it only uses 2 features. The decision trees also have lower performance than the full lasso model, but they provide interpretable rules that can be easily understood and applied, which may be valuable in certain contexts despite the drop in accuracy.
+Also there is a comparison of the metrics of these interpretable models against the full lasso-based models. The 2-feature LR heatmap model has only slightly lower performance than the full lasso model (AUC 0.655 vs 0.665), so these two features carry most of its information. The decision trees have lower performance than the full lasso model, but they provide interpretable rules that can be easily understood and applied, which may be valuable in certain contexts despite the drop in accuracy.
 
 
 ## 12.3 Clustered heatmap of match data with model predictions
@@ -1569,7 +1571,7 @@ pheatmap(
   treeheight_col           = 40
 )
 ```
-The clustered heatmap reveals that matches naturally separate into two groups corresponding to wins and losses based on feature values alone, validating that the engineered features carry genuine discriminative signal. Model errors concentrate in the transition zone between clusters — matches where feature values give conflicting signals — confirming that prediction uncertainty is driven by genuine match ambiguity rather than model failure. All three models agree on the clear cases; disagreements occur only in the uncertain middle region.
+The clustered heatmap shows a partial separation: clusters with mostly positive differences contain more wins and clusters with mostly negative differences contain more losses, but wins and losses are mixed in every part of the map. Model errors are spread over the whole heatmap rather than limited to one transition zone, and the three models are often wrong on the same matches. This is consistent with an accuracy of around 62% on these features: they carry real signal, but a large part of the outcome is not explained by them.
 
 # 13 Tuning
 
@@ -1627,14 +1629,14 @@ coef(lr_final) %>%
        x = "", y = "Coefficient (ridge)", fill = "Direction")
 ```
 
-Plot to see which features are most influential in the final logistic regression model. The same our well-known features like `diff_surface_win_rate`, `diff_hold_pct`, and `diff_1st_serve_win_pct` are among the most important, which is consistent with previous models. Continent like features are also present at the top of the list, which suggests that there may be some geographical patterns in player performance or match outcomes.
+Plot to see which features are most influential in the final logistic regression model. The same our well-known features like `diff_surface_win_rate`, `diff_hold_pct`, and `diff_1stserve_pct` are among the most important, which is consistent with previous models. Continent like features are also present at the top of the list, which suggests that there may be some geographical patterns in player performance or match outcomes.
 
 ```{r compare LR results}
 lr_metrics <- bind_rows(
   eval_metrics(pred_class_lr_final, pred_prob_lr_final,
                val_data$did_win, "LR — final features (33)"),
   eval_metrics(pred_class_lr_lasso,  pred_prob_lr_lasso,
-               val_data$did_win, "LR — lasso features (13)"),
+               val_data$did_win, "LR — lasso features (10)"),
   # lr b
   eval_metrics(pred_class_lr_B, pred_prob_lr_B,
                val_data$did_win, "LR — scenario B (61)")
@@ -1646,7 +1648,7 @@ lr_metrics %>%
                caption = "Scenario 4 — Visual models vs full Scenario 1 models")
 ```
 
-All metrics are similar and despite lasso having worst number we choose this model for tuning, because it has just 13 features so it can be easily interpreted and used for insights.
+The final features (33) perform almost as well as the full set (AUC 0.702 vs 0.705), while the lasso features are clearly worse (AUC 0.665). We still choose the lasso model for tuning, because it has just 10 features so it can be easily interpreted and used for insights. The price is about 0.04 AUC, so the final LR is an interpretable model, not the best possible LR.
 
 ## 13.2 Logistic regression tuning
 
@@ -1814,7 +1816,7 @@ lr_alpha_tuning_lasso %>%
   knitr::kable(caption = "LR alpha tuning — lasso features")
 ``` 
 
-Alpha tuning on the lasso-selected features shows minimal sensitivity to the ridge-lasso tradeoff. AUC increases only 0.003 across the full range from pure ridge (0.7822) to pure lasso (0.7852), with the curve flattening almost completely after alpha=0.4. This is expected — lasso pre-selection already removed uninformative features, leaving a clean 13-feature set where additional regularization type matters very little. Pure lasso (alpha=1) achieves the highest AUC of 0.7852 and is selected as the final configuration, though any alpha above 0.4 would perform equivalently. The lambda values also decrease consistently as alpha increases, reflecting that higher L1 penalty requires less shrinkage magnitude to achieve the same regularization effect.
+Alpha tuning on the lasso-selected features shows no sensitivity to the ridge-lasso tradeoff: AUC is 0.6659 for every alpha from pure ridge to pure lasso. This is expected — lasso pre-selection already removed uninformative features, leaving a clean 10-feature set where additional regularization type matters very little. Alpha=0.3 has the nominally highest AUC and is selected as the final configuration, though any other value would perform equivalently. The lambda values also decrease consistently as alpha increases, reflecting that higher L1 penalty requires less shrinkage magnitude to achieve the same regularization effect.
 
 ### 13.2.2 Trashhold for LR
 ``` {r tuning-lr-threshold}
@@ -1825,7 +1827,7 @@ roc_lr <- roc(as.numeric(val_data$did_win == "win"),
 best_thresh <- coords(roc_lr, "best",
                       best.method = "youden",
                       ret = c("threshold", "sensitivity",
-                              "specificity", "accuracy"))
+                              "specificity", "accuracy"))[1, ]  # ties give several equally good rows
 
 cat("Default threshold (0.5) accuracy:",
     round(mean(pred_class_lr_best_lasso == val_data$did_win), 4), "\n")
@@ -1847,7 +1849,7 @@ bind_rows(
 ) %>% knitr::kable(digits = 4, caption = "LR threshold comparison")
 ```
 
-Threshold tuning via Youden's J statistic identified an optimal threshold of 0.501 — virtually identical to the default 0.5. Accuracy improves by only 0.0008 (0.7190 → 0.7198), confirming that the default threshold is already near-optimal for this balanced dataset. This is expected — with equal class proportions the decision boundary naturally falls at 0.5. The threshold is therefore kept at 0.5 for all final evaluations for simplicity and comparability across models.
+Threshold tuning via Youden's J statistic identified an optimal threshold of 0.509 — very close to the default 0.5. Accuracy improves by only 0.0022 (0.6197 → 0.6219), confirming that the default threshold is already near-optimal for this balanced dataset. This is expected — with equal class proportions the decision boundary naturally falls at 0.5. The threshold is therefore kept at 0.5 for all final evaluations for simplicity and comparability across models.
 
 ## 13.3 Random Forest tuning
 
@@ -1891,7 +1893,7 @@ Grid search tuning is really slow for RF, so we first check the OOB error conver
 
 ``` {r tuning-rf}
 # ── RF tuning on all features ─────────────────────────────────────────────────
-rf_tuning <- map_dfr(c(20, 25, 30, 35, 50, 55, 60), function(m) {
+rf_tuning <- map_dfr(c(4, 7, 12, 20, 25, 30, 35, 50, 55, 60), function(m) {
   set.seed(12)
   rf_tune <- randomForest(
     x     = train_data %>% select(all_of(partition_B)) %>%
@@ -1943,10 +1945,10 @@ rf_tuning %>%
        x = "mtry", y = "Validation AUC")
 ```
 
-We tuned mtry as it has the strongest single impact on Random Forest performance. The plot reveals two distinct regions: a sharp performance jump between the default sqrt(61) ≈ 7 and approximately mtry=35, followed by a flat plateau from 35 to 61 where AUC oscillates between 0.831 and 0.832 with no meaningful trend.
-The key finding is that the default mtry=7 substantially underperforms. This confirms that for this dataset, giving trees access to more features per split is beneficial, likely because most engineered features carry independent signal rather than redundant information.
+We tuned mtry as it has the strongest single impact on Random Forest performance. The best value is the default sqrt(61) ≈ 7 (AUC=0.7135), and AUC tends to decrease slowly with higher mtry, down to 0.708 at mtry=60. The whole range is only about 0.005 wide, so the model is not very sensitive to this parameter.
+Small mtry makes the trees less similar to each other. This helps here because many engineered features are strongly correlated (player value, opponent value and their difference), so considering more of them at each split brings no new information.
 
-Normally we would take 35 or 40 ( something between 35 and 50, the first point where performance stabilizes — rather than the nominal maximum, since higher values offer no benefit while increasing computational cost per tree) but we would need to train it again, we make this model in shiny app as a default with mtry 42
+We therefore keep mtry=7 for the final model, and the Shiny apps use it as the default as well.
 
 ## 13.4 XGBoost tuning
 
@@ -1954,7 +1956,7 @@ Normally we would take 35 or 40 ( something between 35 and 50, the first point w
 # ── XGBoost tuning on all features ───────────────────────────────────────────
 xgb_grid <- expand.grid(
   eta              = c( 0.05, 0.1),
-  max_depth        = c( 7, 10, 13,  15, 19),
+  max_depth        = c(3, 5, 7, 10, 13, 15, 19),
   colsample_bytree = c(0.6, 0.8, 1.0),
   subsample = c(0.6, 0.8, 1.0),
   min_child_weight = c(5, 10, 20, 50)
@@ -1982,9 +1984,8 @@ xgb_tuning_all <- map_dfr(1:nrow(xgb_grid), function(i) {
                        levels = c("loss", "win"))
   tibble(eta = xgb_grid$eta[i],
          max_depth = xgb_grid$max_depth[i],
-         best_nrounds = ifelse(is.null(xgb_tune$best_iteration), 
-                               1000,               
-                               xgb_tune$best_iteration),
+         # xgboost 3 keeps the 0-based best iteration in the attributes
+         best_nrounds = as.integer(xgb.attr(xgb_tune, "best_iteration")) + 1L,
          colsample_bytree = xgb_grid$colsample_bytree[i],
          subsample = xgb_grid$subsample[i],
          min_child_weight = xgb_grid$min_child_weight[i],
@@ -2038,11 +2039,11 @@ xgb_tuning_all %>%
 
 ``` 
 
-XGBoost tuning covered five hyperparameters across a grid of 360 combinations. The boxplot reveals that eta has the strongest individual effect — eta=0.05 consistently outperforms eta=0.1. This confirms that slower learning with more rounds is beneficial for this dataset. subsample=1.0 shows a slight advantage over lower values, suggesting that using all training rows per tree is preferable here — possibly because the dataset is large enough that row subsampling removes useful signal rather than reducing overfitting. colsample_bytree and max_depth show minimal effect across their tested ranges, and min_child_weight similarly has little impact, consistent with our earlier finding that leaf size constraints matter little at this dataset scale.
+XGBoost tuning covered five hyperparameters across a grid of 504 combinations. All of them fall between AUC 0.693 and 0.715, so no parameter has a large effect. Shallow trees work best: max_depth of 3 to 7 gives the highest and most stable AUC, while depths above 10 get worse. eta=0.05 is slightly better than eta=0.1, and a higher min_child_weight and lower colsample_bytree also help a little. All of these restrict the model, which suggests that the signal is weak and more complex models start to fit noise.
 
-The top configuration is eta=0.05, max_depth=19, colsample_bytree=1.0, subsample=0.8, min_child_weight=20, achieving AUC=0.854.
+The top configuration is eta=0.05, max_depth=7, colsample_bytree=0.6, subsample=1.0, min_child_weight=5, achieving AUC=0.715.
 
-The AUC improvement over the default parameters (0.849 → 0.854) is modest but consistent across the top configurations, confirming genuine improvement rather than overfitting to the validation set.
+The AUC improvement over the default parameters (0.712 → 0.715) is very small, and the best of 504 combinations chosen on the validation set is always slightly optimistic, so it should not be read as a clear improvement.
 
 ## 13.5 Final summary table
 
@@ -2074,9 +2075,9 @@ bind_rows(
                caption = "Tuning summary — lasso features vs all features")
 ```
 
-Tuning improved all three models consistently as we can see from the table. LR gained 0.006 AUC (0.779 → 0.785) through alpha tuning on lasso features. RF improved by 0.018 AUC (0.813 → 0.831) primarily through increasing mtry from the default sqrt(61)≈7 to 40. XGBoost showed the largest gain of 0.008 AUC (0.847 → 0.854) through grid search over eta, depth, and subsampling parameters.
+Tuning had almost no effect, as we can see from the table. LR stayed at the same level (AUC 0.665 → 0.666), RF as well (0.713 → 0.712), because the best mtry is the default one, and XGBoost gained 0.003 AUC (0.712 → 0.715).
 
-XGBoost remains the strongest model after tuning (AUC=0.854, accuracy=76.2%), followed by RF (AUC=0.831) and LR (AUC=0.785). The gap between LR and the tree methods confirms that non-linear feature interactions exist in the data that logistic regression cannot capture regardless of regularization tuning. All three models substantially outperform the rank heuristic baseline, validating that engineered form and serve features add genuine predictive value.
+XGBoost is nominally the strongest model after tuning (AUC=0.715, accuracy=65.3%), closely followed by RF (AUC=0.712) and then LR (AUC=0.666). Most of the gap between LR and the tree methods comes from the feature sets, not from non-linear interactions: the final LR uses only the 10 lasso features without ranking, while LR on all features reaches AUC=0.705. XGBoost and RF beat the rank heuristic baseline (63.3%) by about 2 percentage points; the final LR (62.0%) does not beat it.
 
 ------------------------------------------------------------------------
 
@@ -2123,14 +2124,17 @@ test_metrics <- bind_rows(
 ) %>%
   mutate(across(where(is.numeric), ~ round(., 4)))
 
+cat("Rank heuristic baseline accuracy on the test set:",
+    round(mean((test_data$rank_diff > 0) == (test_data$did_win == "win")) * 100, 2), "%\n")
+
 test_metrics %>%
   knitr::kable(caption = "TEST SET performance — final unbiased evaluation")
 ```
-All three models generalize well to the unseen test set (2024 data), with performance closely matching validation results — confirming no overfitting to the validation set during tuning.
+All three models generalize to the unseen test set (2024 data), with performance close to or slightly better than the validation results, so there is no sign of overfitting to the validation set during tuning.
 
-XGBoost achieves the strongest result with AUC=0.846 and accuracy=76.3%, followed by RF (AUC=0.829, accuracy=75.1%) and LR (AUC=0.788, accuracy=71.0%). The ranking of methods is consistent with validation, and the AUC drop from validation to test is minimal for all three models (XGB: 0.854→0.846, RF: 0.831→0.829, LR: 0.785→0.788 — LR actually improved slightly).
+XGBoost achieves the highest AUC (AUC=0.719, accuracy=65.4%), followed by RF (AUC=0.717, accuracy=65.6%) and LR (AUC=0.685, accuracy=62.2%). The difference between XGBoost and RF is too small to say that one of them is better; RF even has a slightly higher accuracy.
 
-All models substantially outperform the rank heuristic baseline (~63%). The 5-point AUC gap between LR and XGBoost on the test set confirms that non-linear interactions captured by tree ensembles are real and generalizable, not artifacts of the validation tuning process.
+XGBoost and RF outperform the rank heuristic baseline on the test set (63.9%) by about 1.5 percentage points. The LR on lasso features does not outperform it, because it does not use ranking at all. The AUC gap between LR and XGBoost therefore mostly shows the value of the ranking features, not of non-linear interactions.
 
 
 # 15. Saving Models, Metrics, and Feature Importance
@@ -2147,6 +2151,14 @@ saveRDS(lr_best_lasso,           "models/lr_best.rds")
 saveRDS(rf_best_all,             "models/rf_best.rds")
 saveRDS(xgb_best_all,            "models/xgb_best.rds")
 saveRDS(lasso_selected_features, "models/lasso_features.rds")
+
+# ── Models loaded by the Shiny apps (partition B uses the tuned RF and XGB) ───
+saveRDS(lr_A,         "models/lr_partition_A.rds")
+saveRDS(rf_A,         "models/rf_partition_A.rds")
+xgb.save(xgb_A,       "models/xgb_partition_A.model")
+saveRDS(lr_B,         "models/lr_partition_B.rds")
+saveRDS(rf_best_all,  "models/rf_partition_B.rds")
+xgb.save(xgb_best_all, "models/xgb_partition_B.model")
 
 # ── Metrics ───────────────────────────────────────────────────────────────────
 write_csv(test_metrics,
@@ -2232,7 +2244,7 @@ tibble(
        x = "P(win)", y = "Count", fill = "Actual")
 ```
 
-As we expect confusion matrices show that all models have similar true positive and true negative counts, with XGBoost having the highest overall accuracy. The ROC curves confirm that XGBoost has the best discrimination ability (AUC=0.846), followed by RF (AUC=0.829) and LR (AUC=0.788). The predicted probability distributions show that XGBoost produces more confident predictions (more values near 0 and 1) compared to LR, which has a wider spread around 0.5 — consistent with its lower AUC.
+As we expect confusion matrices show that all models have similar true positive and true negative counts, with RF and XGBoost having almost the same accuracy and LR a lower one. The ROC curves of XGBoost (AUC=0.719) and RF (AUC=0.717) nearly overlap, and LR (AUC=0.685) is below them. The predicted probability distributions show that XGBoost and RF produce more confident predictions (more values near 0 and 1) compared to LR, whose predictions are concentrated around 0.5 — consistent with its lower AUC. The win and loss distributions overlap strongly for all models.
 
 ------------------------------------------------------------------------
 
@@ -2240,14 +2252,15 @@ As we expect confusion matrices show that all models have similar true positive 
 
 We started with our hypothesis:
 "While ATP match outcomes are primarily determined by relative player ranking, historically engineered form and serve-style features provide measurable additional predictive power, and the relative contribution of each feature class differs across model families."
-We confirmed this hypothesis through a comprehensive modelling pipeline:
+The results support this hypothesis, but the additional predictive power is small:
 
 -We engineered a rich set of features capturing player form, serve style, fatigue, H2H history, and surface-specific performance, extending the feature space from basic ranking to 61 variables.
--All three models showed substantial performance gains from engineered features over ranking alone — confirming that form and serve statistics add genuine predictive signal beyond what ranking captures.
+-All three models gained from engineered features over the baseline features, but only by 0.007 to 0.021 AUC on the validation set — form and serve statistics add some signal beyond what ranking captures, while ranking remains the main predictor.
 -Feature importance analysis confirmed that form and serve features are among the strongest predictors, particularly diff_hold_pct and diff_surface_win_rate, which appeared consistently across both method families.
 
-XGBoost achieved the best test performance (AUC=0.846, accuracy=76.3%), followed by RF (AUC=0.829) and LR (AUC=0.788). The consistent gap between LR and tree methods suggests genuine non-linear interactions in the data that linear models cannot capture.
-All models substantially outperform the rank heuristic baseline (~63%), validating the overall approach.
+XGBoost achieved the highest test AUC (0.719, accuracy=65.4%), practically tied with RF (0.717, accuracy=65.6%), followed by LR on lasso features (0.685, accuracy=62.2%). XGBoost and RF outperform the rank heuristic baseline (63.9% on the test set) by about 1.5 percentage points. Linear and tree-based models perform similarly when they get the same features, so we found only weak evidence of non-linear interactions.
+
+An earlier version of this notebook reported a test AUC of 0.846 for XGBoost. That result was caused by future leakage: all rounds of a tournament share one date and some source files list the final first, so the rolling features of early rounds already contained results of later rounds. `preprocessing.Rmd` now sorts matches in playing order and all models were retrained.
 
 
 

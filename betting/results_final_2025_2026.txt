@@ -1,0 +1,57 @@
+
+## XGBoost settings chosen on 2023 
+ features depth mcw rounds logloss
+  project     5  50    202   0.613
+ with_elo     7  50    200   0.613
+
+Odds matched: 1136 of 1141 
+
+## FINAL TEST 2025-2026 - prediction quality on matches with odds 
+    model    n accuracy   auc logloss
+ p_market 1136    0.699 0.764   0.579
+      xgb 1136    0.685 0.747   0.592
+       lr 1136    0.680 0.747   0.595
+       rf 1136    0.687 0.740   0.600
+  xgb_elo 1136    0.681 0.747   0.592
+
+## FINAL TEST 2025-2026 - information added to the market price 
+   model   coef    se p_value
+     xgb 0.1894 0.177   0.284
+      lr 0.2294 0.163   0.159
+      rf 0.0709 0.151   0.638
+ xgb_elo 0.1307 0.183   0.476
+
+## FINAL TEST 2025-2026 - ROI per flat bet, margin 4.61 % 
+                                     rule bets avg_price     roi      lo     hi
+                           A  XGB, ev > 0  902      3.30 -0.0648 -0.1601 0.0349
+                         B  XGB, ev > 5 %  681      3.63 -0.0407 -0.1571 0.0782
+ C  XGB, ev > 0, Masters 1000, price <= 3  374      2.01 -0.0843 -0.1832 0.0146
+       D  XGB + Elo, ev > 5 %, price <= 2  165      1.66 -0.0895 -0.2138 0.0346
+    E  favourite q >= 70 %, XGB p >= 60 %  433      1.20 -0.0224 -0.0675 0.0205
+         F  favourite q >= 70 %, no model  451      1.21 -0.0298 -0.0753 0.0129
+
+## FINAL TEST 2025-2026 - ROI per flat bet, margin 2.00 % 
+                                     rule bets avg_price      roi      lo     hi
+                           A  XGB, ev > 0 1023      3.21 -0.03791 -0.1254 0.0520
+                         B  XGB, ev > 5 %  795      3.52 -0.03015 -0.1381 0.0815
+ C  XGB, ev > 0, Masters 1000, price <= 3  418      1.98 -0.06878 -0.1586 0.0226
+       D  XGB + Elo, ev > 5 %, price <= 2  220      1.61 -0.03572 -0.1396 0.0680
+    E  favourite q >= 70 %, XGB p >= 60 %  433      1.23  0.00244 -0.0439 0.0464
+         F  favourite q >= 70 %, no model  451      1.24 -0.00519 -0.0518 0.0387
+
+## FINAL TEST 2025-2026 - ROI per flat bet, margin 0.00 % 
+                                     rule bets avg_price     roi      lo     hi
+                           A  XGB, ev > 0 1136      3.14 -0.0248 -0.1074 0.0595
+                         B  XGB, ev > 5 %  886      3.43 -0.0246 -0.1189 0.0827
+ C  XGB, ev > 0, Masters 1000, price <= 3  467      1.96 -0.0472 -0.1381 0.0385
+       D  XGB + Elo, ev > 5 %, price <= 2  257      1.60  0.0171 -0.0798 0.1088
+    E  favourite q >= 70 %, XGB p >= 60 %  433      1.26  0.0225 -0.0248 0.0673
+         F  favourite q >= 70 %, no model  451      1.26  0.0147 -0.0328 0.0595
+
+## XGB ev > 0, 2025 
+ bets avg_price     roi     lo     hi
+  590      3.55 -0.0882 -0.208 0.0336
+
+## XGB ev > 0, 2026 
+ bets avg_price     roi     lo    hi
+  312      2.82 -0.0204 -0.176 0.143
